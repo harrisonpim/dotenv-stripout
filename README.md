@@ -53,7 +53,7 @@ A filter only runs on machines where it is installed. For a team:
    # .pre-commit-config.yaml
    repos:
      - repo: https://github.com/harrisonpim/dotenv-stripout
-       rev: 0.2.0
+       rev: 0.9.0
        hooks:
          - id: dotenv-stripout
    ```
