@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use crate::git::{self, At};
 use crate::strip::{strip, Code, Finding, Kind};
@@ -400,7 +401,7 @@ fn advise_restaging(cwd: &Path, failed: &[Vec<u8>], attributes: &Attributes) -> 
     Ok(())
 }
 
-pub fn run_check(rev: Option<&str>, require_filter: bool) -> Result<i32, Error> {
+pub fn run_check(rev: Option<&str>, require_filter: bool) -> Result<ExitCode, Error> {
     git::require_version()?;
     let extra: &[&[u8]] = if require_filter { PROBE_PATHS } else { &[] };
     let (cwd, failures, attributes) = find_failures(rev, extra)?;
@@ -442,7 +443,7 @@ pub fn run_check(rev: Option<&str>, require_filter: bool) -> Result<i32, Error> 
             }
         }
     }
-    Ok(if !failed.is_empty() || !problems.is_empty() { 1 } else { 0 })
+    Ok(if failed.is_empty() && problems.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
 #[cfg(test)]

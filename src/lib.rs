@@ -5,22 +5,45 @@ pub mod git;
 pub mod install;
 pub mod strip;
 
+use std::fmt;
 use std::io::Write;
+use std::process::ExitCode;
 
-/// Why a command failed, and its exit code: 1 refused, 3 environment error.
+/// Why a command failed.
 #[derive(Debug)]
-pub struct Error {
-    pub message: String,
-    pub code: i32,
+pub enum Error {
+    /// Exit 1: the command refused, as for a conflicting setup.
+    Refused(String),
+    /// Exit 3: not a repository, git missing or too old, I/O.
+    Env(String),
 }
 
 impl Error {
     pub fn env(message: impl Into<String>) -> Error {
-        Error { message: message.into(), code: 3 }
+        Error::Env(message.into())
     }
 
     pub fn refused(message: impl Into<String>) -> Error {
-        Error { message: message.into(), code: 1 }
+        Error::Refused(message.into())
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            Error::Refused(message) | Error::Env(message) => message,
+        }
+    }
+
+    pub fn exit_code(&self) -> ExitCode {
+        ExitCode::from(match self {
+            Error::Refused(_) => 1,
+            Error::Env(_) => 3,
+        })
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(self.message())
     }
 }
 

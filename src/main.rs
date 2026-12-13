@@ -7,9 +7,10 @@ use std::env;
 use std::ffi::OsString;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use dotenv_stripout::check::{self, display_path};
-use dotenv_stripout::install::{self, InstallOptions};
+use dotenv_stripout::install::{self, InstallOptions, Scope};
 use dotenv_stripout::{emit_out, git, strip, Error};
 
 const MAX_INPUT: usize = 64 * 1024 * 1024;
@@ -160,7 +161,42 @@ options:
     },
 ];
 
-/// What a command line asks for, once parsed.
+/// What a command line asks for.
+enum Action {
+    Filter,
+    /// No command, at a terminal: show the help and this repository's status.
+    Overview,
+    /// Help or the version, to print before exiting 0.
+    Print(String),
+    Run(Command),
+}
+
+enum Command {
+    Strip(Option<OsString>),
+    Check { rev: Option<String>, require_filter: bool },
+    Install(InstallOptions),
+    Uninstall(Option<Scope>),
+    Status { global: bool },
+}
+
+/// A usage error, printed as argparse prints one; exit 2.
+struct Usage {
+    usage: &'static str,
+    prog: String,
+    message: String,
+}
+
+impl Usage {
+    fn top(message: impl Into<String>) -> Usage {
+        Usage { usage: USAGE, prog: "dotenv-stripout".into(), message: message.into() }
+    }
+
+    fn print(&self) {
+        let _ = writeln!(io::stderr(), "{}\n{}: error: {}", self.usage, self.prog, self.message);
+    }
+}
+
+/// A subcommand's options and positionals, before they mean anything.
 struct Parsed {
     command: &'static str,
     options: Vec<(&'static str, Option<String>)>,
@@ -172,50 +208,77 @@ impl Parsed {
         self.options.iter().any(|(n, _)| *n == name)
     }
 
-    fn value(&self, name: &str) -> Option<&str> {
-        self.options.iter().rev().find(|(n, _)| *n == name).and_then(|(_, v)| v.as_deref())
+    fn value(&self, name: &str) -> Option<String> {
+        self.options.iter().rev().find(|(n, _)| *n == name).and_then(|(_, v)| v.clone())
     }
 
-    fn scope(&self) -> Option<&'static str> {
-        let scopes = ["--local", "--global", "--shared"];
-        let last = self.options.iter().rev().find(|(n, _)| scopes.contains(n))?;
-        Some(&last.0[2..])
+    fn scope(&self) -> Option<Scope> {
+        self.options.iter().rev().find_map(|(name, _)| match *name {
+            "--local" => Some(Scope::Local),
+            "--global" => Some(Scope::Global),
+            "--shared" => Some(Scope::Shared),
+            _ => None,
+        })
+    }
+
+    fn action(self) -> Action {
+        let command = match self.command {
+            "clean" => return Action::Filter,
+            "strip" => Command::Strip(self.positionals.first().cloned()),
+            "check" => Command::Check {
+                rev: self.value("--rev"),
+                require_filter: self.has("--require-filter"),
+            },
+            "install" => Command::Install(InstallOptions {
+                scope: self.scope(),
+                portable: self.has("--portable"),
+                command: self.value("--command"),
+                if_repo: self.has("--if-repo"),
+                dry_run: self.has("--dry-run"),
+            }),
+            "uninstall" => Command::Uninstall(self.scope()),
+            "status" => Command::Status { global: self.has("--global") },
+            other => unreachable!("{other}"),
+        };
+        Action::Run(command)
     }
 }
 
-fn main() {
+fn main() -> ExitCode {
     std::panic::set_hook(Box::new(|_| {
         // No details: a panic message could quote what was being parsed.
         let _ =
             writeln!(io::stderr(), "dotenv-stripout: internal error; please report it at {ISSUES}");
     }));
-    std::process::exit(run(env::args_os().skip(1).collect()));
+    run(env::args_os().skip(1).collect())
 }
 
-fn run(args: Vec<OsString>) -> i32 {
+fn run(args: Vec<OsString>) -> ExitCode {
     // git runs the filter once per staged file, so it skips everything else.
     if (args.len() == 1 && args[0] == "clean") || (args.is_empty() && !io::stdin().is_terminal()) {
         return run_filter();
     }
-    let parsed = match parse(&args) {
-        Ok(parsed) => parsed,
-        Err(code) => return code,
-    };
-    let Some(parsed) = parsed else {
-        // a person typed it, at a terminal
-        emit_out(&format!("{USAGE}\n{HELP}"));
-        emit_out(&format!("\n{}", status_summary()));
-        return 2;
-    };
-    if parsed.command == "clean" {
-        return run_filter();
-    }
-    prepare_git_env();
-    match run_command(&parsed) {
-        Ok(code) => code,
-        Err(error) => {
-            say(&format!("error: {}", error.message));
-            error.code
+    match parse(&args) {
+        Err(usage) => {
+            usage.print();
+            ExitCode::from(2)
+        }
+        Ok(Action::Print(text)) => {
+            emit_out(&text);
+            ExitCode::SUCCESS
+        }
+        Ok(Action::Overview) => {
+            emit_out(&format!("{USAGE}\n{HELP}"));
+            emit_out(&format!("\n{}", status_summary()));
+            ExitCode::from(2)
+        }
+        Ok(Action::Filter) => run_filter(),
+        Ok(Action::Run(command)) => {
+            prepare_git_env();
+            run_command(command).unwrap_or_else(|error| {
+                say(&format!("error: {error}"));
+                error.exit_code()
+            })
         }
     }
 }
@@ -226,33 +289,32 @@ fn say(text: &str) {
 
 /// The clean filter, stdin to stdout. Notices go only to a terminal, to keep
 /// them out of IDE git panes.
-fn run_filter() -> i32 {
+fn run_filter() -> ExitCode {
+    let failed = |message: &str| {
+        say(message);
+        ExitCode::from(3)
+    };
     let mut data = Vec::new();
     if io::stdin().lock().take(MAX_INPUT as u64 + 1).read_to_end(&mut data).is_err() {
-        say("cannot read standard input");
-        return 3;
+        return failed("cannot read standard input");
     }
     if data.len() > MAX_INPUT {
-        say(&format!("input is larger than {} MiB; refusing to filter it", MAX_INPUT >> 20));
-        return 3;
+        return failed(&format!(
+            "input is larger than {} MiB; refusing to filter it",
+            MAX_INPUT >> 20
+        ));
     }
     let result = strip::strip(&data);
     let mut out = io::stdout().lock();
     if out.write_all(&result.output).and_then(|()| out.flush()).is_err() {
-        say("cannot write standard output");
-        return 3;
+        return failed("cannot write standard output");
     }
     if !result.notices.is_empty() && io::stderr().is_terminal() {
         for notice in &result.notices {
             say(&format!("line {}: {}", notice.line, notice.message));
         }
     }
-    0
-}
-
-fn usage_error(usage: &str, prog: &str, message: &str) -> i32 {
-    let _ = writeln!(io::stderr(), "{usage}\n{prog}: error: {message}");
-    2
+    ExitCode::SUCCESS
 }
 
 /// The option `arg` names: exact, or a unique prefix (as argparse allows).
@@ -297,9 +359,7 @@ fn is_negative_number(arg: &str) -> bool {
     }
 }
 
-/// Parse the command line; None for no command at all.
-fn parse(args: &[OsString]) -> Result<Option<Parsed>, i32> {
-    let top_usage = |message: &str| usage_error(USAGE, "dotenv-stripout", message);
+fn parse(args: &[OsString]) -> Result<Action, Usage> {
     let mut unrecognized = Vec::new();
     let mut rest = args.iter();
     let top_names = ["--help", "--version", "-h", "-V", "-v"];
@@ -313,43 +373,39 @@ fn parse(args: &[OsString]) -> Result<Option<Parsed>, i32> {
             break Some(arg);
         }
         match find_option(&text, &top_names) {
-            Ok(Some("--help" | "-h")) => {
-                emit_out(&format!("{USAGE}\n{HELP}"));
-                return Err(0);
-            }
-            Ok(Some(_)) => {
-                emit_out(&format!("dotenv-stripout {VERSION}"));
-                return Err(0);
-            }
+            Ok(Some("--help" | "-h")) => return Ok(Action::Print(format!("{USAGE}\n{HELP}"))),
+            Ok(Some(_)) => return Ok(Action::Print(format!("dotenv-stripout {VERSION}"))),
             Ok(None) => unrecognized.push(text.into_owned()),
-            Err(message) => return Err(top_usage(&message)),
+            Err(message) => return Err(Usage::top(message)),
         }
     };
     let Some(command) = command else {
         if !unrecognized.is_empty() {
-            return Err(top_usage(&format!("unrecognized arguments: {}", unrecognized.join(" "))));
+            return Err(Usage::top(format!("unrecognized arguments: {}", unrecognized.join(" "))));
         }
-        return Ok(None);
+        return Ok(Action::Overview);
     };
     let name = command.to_string_lossy();
     let Some(sub) = COMMANDS.iter().find(|c| c.name == name) else {
         let choices: Vec<String> = COMMANDS.iter().map(|c| format!("'{}'", c.name)).collect();
-        return Err(top_usage(&format!(
+        return Err(Usage::top(format!(
             "argument COMMAND: invalid choice: '{name}' (choose from {})",
             choices.join(", ")
         )));
     };
-    let parsed = parse_subcommand(sub, rest.cloned().collect(), unrecognized)?;
-    Ok(Some(parsed))
+    parse_subcommand(sub, rest.cloned().collect(), unrecognized)
 }
 
 fn parse_subcommand(
     sub: &'static Subcommand,
     args: Vec<OsString>,
     mut unrecognized: Vec<String>,
-) -> Result<Parsed, i32> {
-    let prog = format!("dotenv-stripout {}", sub.name);
-    let fail = |message: &str| usage_error(sub.usage, &prog, message);
+) -> Result<Action, Usage> {
+    let fail = |message: String| Usage {
+        usage: sub.usage,
+        prog: format!("dotenv-stripout {}", sub.name),
+        message,
+    };
     let mut names: Vec<&str> = sub.options.iter().map(|s| s.name).collect();
     names.extend(["--help", "-h"]);
     let mut parsed = Parsed { command: sub.name, options: Vec::new(), positionals: Vec::new() };
@@ -374,8 +430,7 @@ fn parse_subcommand(
         }
         if text == "-h" || find_option(&text, &["--help"]) == Ok(Some("--help")) {
             let help = sub.help.replace("SCOPE", SCOPE_HELP);
-            emit_out(&format!("{}\n\n{help}", sub.usage));
-            return Err(0);
+            return Ok(Action::Print(format!("{}\n\n{help}", sub.usage)));
         }
         let (word, inline) = match text.split_once('=') {
             Some((word, value)) if word.starts_with("--") => {
@@ -389,20 +444,20 @@ fn parse_subcommand(
                 unrecognized.push(text);
                 continue;
             }
-            Err(message) => return Err(fail(&message)),
+            Err(message) => return Err(fail(message)),
         };
         let spec = sub.options.iter().find(|s| s.name == name).expect("known option");
         let value = match (spec.value, inline) {
             (false, None) => None,
             (false, Some(value)) => {
-                return Err(fail(&format!("argument {name}: ignored explicit argument '{value}'")))
+                return Err(fail(format!("argument {name}: ignored explicit argument '{value}'")))
             }
             (true, Some(value)) => Some(value),
             (true, None) => match args.next() {
                 Some(next) if looks_positional(&next.to_string_lossy(), &names) => {
                     Some(next.to_string_lossy().into_owned())
                 }
-                _ => return Err(fail(&format!("argument {name}: expected one argument"))),
+                _ => return Err(fail(format!("argument {name}: expected one argument"))),
             },
         };
         if spec.group != 0 {
@@ -411,16 +466,15 @@ fn parse_subcommand(
                     && sub.options.iter().any(|s| s.name == *other && s.group == spec.group)
             });
             if let Some((other, _)) = clash {
-                return Err(fail(&format!("argument {name}: not allowed with argument {other}")));
+                return Err(fail(format!("argument {name}: not allowed with argument {other}")));
             }
         }
         parsed.options.push((name, value));
     }
     if !unrecognized.is_empty() {
-        let message = format!("unrecognized arguments: {}", unrecognized.join(" "));
-        return Err(usage_error(USAGE, "dotenv-stripout", &message));
+        return Err(Usage::top(format!("unrecognized arguments: {}", unrecognized.join(" "))));
     }
-    Ok(parsed)
+    Ok(parsed.action())
 }
 
 fn prepare_git_env() {
@@ -443,48 +497,38 @@ fn prepare_git_env() {
     }
 }
 
-fn run_command(parsed: &Parsed) -> Result<i32, Error> {
-    match parsed.command {
-        "strip" => Ok(strip_command(parsed.positionals.first())),
-        "check" => check::run_check(parsed.value("--rev"), parsed.has("--require-filter")),
-        "install" => install::install(&InstallOptions {
-            scope: parsed.scope(),
-            portable: parsed.has("--portable"),
-            command: parsed.value("--command"),
-            if_repo: parsed.has("--if-repo"),
-            dry_run: parsed.has("--dry-run"),
-        }),
-        "uninstall" => install::uninstall(parsed.scope()),
-        "status" => install::status(parsed.has("--global")),
-        other => unreachable!("{other}"),
+fn run_command(command: Command) -> Result<ExitCode, Error> {
+    match command {
+        Command::Strip(path) => strip_command(path),
+        Command::Check { rev, require_filter } => check::run_check(rev.as_deref(), require_filter),
+        Command::Install(options) => install::install(&options).map(|()| ExitCode::SUCCESS),
+        Command::Uninstall(scope) => install::uninstall(scope).map(|()| ExitCode::SUCCESS),
+        Command::Status { global } => install::status(global),
     }
 }
 
-fn strip_command(path: Option<&OsString>) -> i32 {
-    let path = path.filter(|p| *p != "-");
-    let name = match path {
+fn strip_command(path: Option<OsString>) -> Result<ExitCode, Error> {
+    let path = path.filter(|p| p != "-");
+    let name = match &path {
         Some(path) => path.to_string_lossy().into_owned(),
         None => "<stdin>".to_string(),
     };
     let mut data = Vec::new();
-    let read = match path {
+    let read = match &path {
         None => io::stdin().lock().take(MAX_INPUT as u64 + 1).read_to_end(&mut data),
         Some(path) => std::fs::File::open(Path::new(path))
             .and_then(|file| file.take(MAX_INPUT as u64 + 1).read_to_end(&mut data)),
     };
     if let Err(error) = read {
-        say(&format!("error: cannot read {name}: {}", git::strerror(&error)));
-        return 3;
+        return Err(Error::env(format!("cannot read {name}: {}", git::strerror(&error))));
     }
     if data.len() > MAX_INPUT {
-        say(&format!("error: {name} is larger than 64 MiB"));
-        return 3;
+        return Err(Error::env(format!("{name} is larger than 64 MiB")));
     }
     let result = strip::strip(&data);
     let mut out = io::stdout().lock();
     if let Err(error) = out.write_all(&result.output).and_then(|()| out.flush()) {
-        say(&format!("error: {}", git::strerror(&error)));
-        return 3;
+        return Err(Error::env(git::strerror(&error)));
     }
     drop(out);
     // Shown as typed, since a backslash is a path character on Windows; only
@@ -498,7 +542,7 @@ fn strip_command(path: Option<&OsString>) -> i32 {
     for notice in &result.notices {
         let _ = writeln!(err, "{name}:{}: warning: {}", notice.line, notice.message);
     }
-    0
+    Ok(ExitCode::SUCCESS)
 }
 
 fn status_summary() -> String {
@@ -511,11 +555,73 @@ fn status_summary() -> String {
         Err(error) => Err(error),
     };
     match diagnosis {
-        Err(error) => format!("Status: unavailable ({}).", error.message),
+        Err(error) => format!("Status: unavailable ({error})."),
         Ok(d) if d.protected => "Status: this repository is protected.".into(),
         Ok(d) => format!(
             "Status: this repository is NOT protected: {}\nRun `dotenv-stripout status` for details.",
             d.problems.first().map(String::as_str).unwrap_or_default()
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_args(args: &[&str]) -> Result<Action, Usage> {
+        parse(&args.iter().map(OsString::from).collect::<Vec<_>>())
+    }
+
+    fn usage_message(args: &[&str]) -> String {
+        match parse_args(args) {
+            Err(usage) => usage.message,
+            Ok(_) => panic!("{args:?} parsed"),
+        }
+    }
+
+    #[test]
+    fn commands_and_options() {
+        assert!(matches!(parse_args(&[]), Ok(Action::Overview)));
+        assert!(matches!(parse_args(&["clean"]), Ok(Action::Filter)));
+        assert!(matches!(parse_args(&["-V"]), Ok(Action::Print(v)) if v.ends_with(VERSION)));
+        assert!(matches!(
+            parse_args(&["check", "--rev", "HEAD"]),
+            Ok(Action::Run(Command::Check { rev: Some(rev), require_filter: false })) if rev == "HEAD"
+        ));
+        // a unique prefix names an option, as in argparse
+        assert!(matches!(
+            parse_args(&["uninstall", "--glo"]),
+            Ok(Action::Run(Command::Uninstall(Some(Scope::Global))))
+        ));
+    }
+
+    #[test]
+    fn arguments_that_look_like_options() {
+        for name in ["-1", "-.5", "- spaced"] {
+            assert!(matches!(
+                parse_args(&["strip", name]),
+                Ok(Action::Run(Command::Strip(Some(path)))) if path == name
+            ));
+        }
+        assert!(matches!(
+            parse_args(&["strip", "--", "-x"]),
+            Ok(Action::Run(Command::Strip(Some(path)))) if path == "-x"
+        ));
+        assert_eq!(usage_message(&["strip", "-1."]), "unrecognized arguments: -1.");
+    }
+
+    #[test]
+    fn usage_errors() {
+        assert_eq!(usage_message(&["status", "--"]), "unrecognized arguments: --");
+        assert_eq!(
+            usage_message(&["install", "--local", "--global"]),
+            "argument --global: not allowed with argument --local"
+        );
+        assert_eq!(
+            usage_message(&["check", "--staged=x"]),
+            "argument --staged: ignored explicit argument 'x'"
+        );
+        assert_eq!(usage_message(&["check", "--rev"]), "argument --rev: expected one argument");
+        assert!(usage_message(&["frob"]).starts_with("argument COMMAND: invalid choice: 'frob'"));
     }
 }
