@@ -93,4 +93,4 @@ The filter applies to `*.env` and `*.env.*`, but not to templates (`.env.example
 
 If git says `clean filter 'dotenvstripout' failed`, the filter couldn't run (usually because the tool was reinstalled or moved), so nothing was staged. Run `dotenv-stripout install` again.
 
-MIT licensed. See [CONTRIBUTING.md](CONTRIBUTING.md) to help out.
+MIT licensed. See [CONTRIBUTING.md](https://github.com/harrisonpim/dotenv-stripout/blob/main/CONTRIBUTING.md) to help out.
