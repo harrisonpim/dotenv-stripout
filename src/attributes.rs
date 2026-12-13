@@ -159,7 +159,7 @@ fn simplify_verbatim(path: PathBuf) -> PathBuf {
 /// symlinked dotfile stays a symlink.
 pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let target = realpath(path);
-    let folder = target.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+    let folder = target.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     fs::create_dir_all(&folder)?;
     let existing = fs::metadata(&target).ok().map(|m| m.permissions());
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -194,7 +194,7 @@ fn sync(file: &fs::File) -> std::io::Result<()> {
 
 fn is_unsupported(error: &std::io::Error) -> bool {
     // ENOTSUP on macOS, EOPNOTSUPP on Linux, and EINVAL
-    cfg!(unix) && matches!(error.raw_os_error(), Some(45) | Some(95) | Some(22))
+    cfg!(unix) && matches!(error.raw_os_error(), Some(45 | 95 | 22))
 }
 
 fn create_temp(folder: &Path, name: &str) -> std::io::Result<(PathBuf, fs::File)> {
@@ -204,7 +204,7 @@ fn create_temp(folder: &Path, name: &str) -> std::io::Result<(PathBuf, fs::File)
         match fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
             Ok(file) => return Ok((temp, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 100 => {
-                attempt += 1
+                attempt += 1;
             }
             Err(e) => return Err(e),
         }

@@ -1,7 +1,18 @@
 //! Remove the values from a .env file, in one linear pass that only deletes bytes.
+//!
+//! ```
+//! use dotenv_stripout::strip::{strip, Kind};
+//!
+//! let result = strip(b"# Stripe\nAPI_KEY=sk_live_123\n");
+//! assert_eq!(result.output, b"# Stripe\nAPI_KEY=\n");
+//! assert_eq!(result.findings[0].kind, Kind::Value);
+//! assert_eq!(result.findings[0].key.as_deref(), Some("API_KEY"));
+//! ```
 
 use std::collections::HashMap;
 
+/// Something `strip` removed, on a 1-based line. `key` names the assignment
+/// whose value it was, if any.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
     pub line: usize,
@@ -31,6 +42,7 @@ impl Kind {
     }
 }
 
+/// A warning about the input. The message never quotes a value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
     pub line: usize,
@@ -95,6 +107,8 @@ impl Code {
     }
 }
 
+/// `output` is the input with every value removed: always a subsequence of
+/// it, and unchanged by stripping again.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StripResult {
     pub output: Vec<u8>,
@@ -114,6 +128,8 @@ const SH_COMMAND_SPECIAL: &[u8] = b";&|()<>$`'\"\\\x00";
 const WORD: u8 = b'A';
 const FAR: usize = usize::MAX;
 
+/// Strip the values from a .env file. Never fails: lines it does not
+/// recognise are removed, and reported as findings.
 pub fn strip(data: &[u8]) -> StripResult {
     Stripper::new(data).run()
 }

@@ -1,5 +1,7 @@
 //! A git clean filter that removes the values from .env files.
 
+#![deny(unsafe_code)]
+
 pub mod attributes;
 pub mod check;
 pub mod git;

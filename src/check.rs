@@ -54,7 +54,7 @@ fn partition(data: &[u8], separator: u8) -> (&[u8], &[u8]) {
 }
 
 fn words(data: &[u8]) -> Vec<&[u8]> {
-    data.split(|b| b.is_ascii_whitespace()).filter(|w| !w.is_empty()).collect()
+    data.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty()).collect()
 }
 
 /// Index entries (GIT_INDEX_FILE is honoured), from the top level.
@@ -110,9 +110,7 @@ pub fn is_candidate(entry: &Entry, attribute: Option<&str>) -> bool {
     }
     match attribute {
         Some(git::DRIVER) => true,
-        None | Some("unspecified") | Some("set") => {
-            git::is_candidate_name(&git::basename(&entry.path))
-        }
+        None | Some("unspecified" | "set") => git::is_candidate_name(&git::basename(&entry.path)),
         _ => false, // another filter, or -filter
     }
 }

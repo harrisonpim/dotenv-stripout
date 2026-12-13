@@ -60,7 +60,7 @@ pub fn block_lines() -> Vec<String> {
     lines
 }
 
-/// Absolute paths. In a linked worktree git_dir is .git/worktrees/<id>, and
+/// Absolute paths. In a linked worktree `git_dir` is `.git/worktrees/<id>`, and
 /// common_dir is where config and info/attributes live.
 #[derive(Debug, Clone)]
 pub struct Repo {
@@ -211,7 +211,7 @@ pub fn parse_version(text: &str) -> Vec<u32> {
     let word = words.get(2).copied().unwrap_or("");
     let mut numbers = Vec::new();
     for part in word.split('.').take(3) {
-        let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
         match digits.parse() {
             Ok(n) => numbers.push(n),
             Err(_) => break,
@@ -371,8 +371,7 @@ fn make_temp_dir(parent: &Path, prefix: &str) -> Result<PathBuf, Error> {
 pub fn unique_suffix(attempt: u32) -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
+        .map_or(0, |d| d.subsec_nanos());
     format!("{}-{:x}-{}", std::process::id(), nanos, attempt)
 }
 
@@ -442,7 +441,7 @@ fn attributes_file(at: At, scope: &[&str]) -> Result<PathBuf, Error> {
     if let Some(path) = printed_path(&proc, &cwd) {
         return Ok(path);
     }
-    if !matches!(proc.status.code(), Some(0) | Some(1)) {
+    if !matches!(proc.status.code(), Some(0 | 1)) {
         return Err(Error::env(describe_failure(&args, &proc)));
     }
     Ok(xdg_attributes_path())
@@ -648,7 +647,7 @@ pub fn normpath(path: &Path) -> PathBuf {
                 Some(Component::Normal(_)) => {
                     parts.pop();
                 }
-                Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                Some(Component::RootDir | Component::Prefix(_)) => {}
                 _ => parts.push(component),
             },
             _ => parts.push(component),

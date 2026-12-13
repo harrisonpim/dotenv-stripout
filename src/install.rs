@@ -65,6 +65,7 @@ pub fn is_executable(path: &Path) -> bool {
 
 /// access(2) with X_OK, which (unlike the mode bits) knows who we are.
 #[cfg(unix)]
+#[allow(unsafe_code)]
 fn can_execute(path: &Path) -> bool {
     use std::os::raw::{c_char, c_int};
     use std::os::unix::ffi::OsStrExt;
@@ -370,9 +371,8 @@ pub fn install(options: &InstallOptions) -> Result<(), Error> {
     if options.dry_run {
         emit_out("dry run: nothing will be changed");
     }
-    let repo = match find_repo_for_install(options.scope, options.if_repo)? {
-        Ok(repo) => repo,
-        Err(()) => return Ok(()),
+    let Ok(repo) = find_repo_for_install(options.scope, options.if_repo)? else {
+        return Ok(());
     };
     let repo = repo.as_ref();
 
@@ -555,7 +555,7 @@ fn rollback_note(leftover: &[String]) -> String {
 }
 
 fn is_unmatched(value: Option<&str>) -> bool {
-    matches!(value, None | Some("unspecified") | Some("set"))
+    matches!(value, None | Some("unspecified" | "set"))
 }
 
 /// Name the .env files that git does not give this filter here.

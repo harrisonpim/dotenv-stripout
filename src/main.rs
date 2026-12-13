@@ -3,6 +3,8 @@
 //! Exit codes: 0 ok; 1 findings, not protected, or refused; 2 usage error;
 //! 3 environment error (not a repository, git missing or too old, I/O, too large).
 
+#![forbid(unsafe_code)]
+
 use std::env;
 use std::ffi::OsString;
 use std::io::{self, IsTerminal, Read, Write};
