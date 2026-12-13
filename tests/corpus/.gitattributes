@@ -1,0 +1,3 @@
+# Corpus files are exact bytes: no clean filter (including this project's own)
+# and no line-ending conversion.
+* -filter -text

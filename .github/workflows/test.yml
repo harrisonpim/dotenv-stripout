@@ -1,20 +1,111 @@
-name: Run tests for each PR
+name: Test
 
 on:
+  push:
+    branches: [main]
   pull_request:
-    branches:
-      - main
-jobs:
-  deploy:
-    runs-on: ubuntu-latest
+  workflow_dispatch:
+  # publish.yml runs the whole suite on the release commit before building.
+  workflow_call:
 
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.8", "3.13"]
     steps:
-      - uses: actions/checkout@v2
-      - name: Set up python
-        uses: actions/setup-python@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.x"
-      - name: Install dependencies
-        run: make setup
-      - name: Test
-        run: pytest
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Install npm dotenv for the differential tests
+        run: npm ci --prefix tests/differential --ignore-scripts
+      - name: Run tests
+        env:
+          PYTHON: ${{ matrix.python }}
+        run: uv run --locked --python "$PYTHON" pytest -q
+
+  git-floor:
+    # Ubuntu 22.04 ships git 2.34.1, the oldest git this release supports.
+    name: test (git 2.34, Ubuntu 22.04)
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      UV_PYTHON_PREFERENCE: only-system
+    steps:
+      - name: Install git, python3 and curl
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git python3
+      - name: Check this is the git 2.34 floor
+        run: |
+          git --version
+          git --version | grep -E '^git version 2\.34\.'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Run tests
+        run: uv run --locked --python python3 pytest -q
+
+  lint:
+    name: lint (ruff)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: ruff check
+        run: uv run --locked --only-group dev ruff check
+      - name: ruff format
+        run: uv run --locked --only-group dev ruff format --check
+
+  package:
+    name: build and smoke-test the wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Build
+        run: uv build
+      - name: Smoke-test the wheel on Python 3.8
+        run: |
+          venv="$RUNNER_TEMP/smoke"
+          uv venv --python 3.8 "$venv"
+          uv pip install --python "$venv" dist/*.whl
+          "$venv/bin/dotenv-stripout" --version
+          out=$(printf 'K=v\nPEM="-----BEGIN X-----\nabc\n-----END X-----"\n' | "$venv/bin/dotenv-stripout")
+          test "$out" = "$(printf 'K=\nPEM=')"
+          # No runtime dependencies: the venv holds only this package.
+          extra=$(uv pip list --python "$venv" --format freeze | grep -v '^dotenv-stripout==' || true)
+          test -z "$extra"

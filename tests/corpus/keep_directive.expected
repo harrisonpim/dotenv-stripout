@@ -1,0 +1,10 @@
+# dotenv-stripout: keep
+PUBLIC_URL=https://example.com
+SECRET=
+#dotenv-stripout:keep
+LOG_LEVEL=debug
+  ##  dotenv-stripout:  keep  
+export DEBUG=true
+# dotenv-stripout: keep
+WIN=1
+OTHER=

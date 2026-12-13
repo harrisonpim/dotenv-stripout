@@ -1,26 +1,110 @@
-# When a new release is created in this repo, the package is built and released 
-# with flit using the same tag.
+# Publishing a GitHub release publishes to PyPI via Trusted Publishing.
+# PyPI trusts this repo's workflow "publish.yml" in the environment "pypi".
 
-name: Publish to pypi with flit
+name: Publish
 
 on:
   release:
-    types: [created]
+    types: [published]
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  deploy:
+  check-version:
+    name: release tag matches the package version
     runs-on: ubuntu-latest
-
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v2
-      - name: Set up python
-        uses: actions/setup-python@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.x"
-      - name: Install dependencies
-        run: make setup
-      - name: Build and publish
+          persist-credentials: false
+      - id: version
+        name: Compare the tag with __version__
         env:
-          FLIT_USERNAME: ${{ secrets.PYPI_USERNAME }}
-          FLIT_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
-        run: make publish
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version=$(python3 - <<'PY'
+          import ast, pathlib
+          tree = ast.parse(pathlib.Path("dotenv_stripout/__init__.py").read_text())
+          for node in tree.body:
+              if isinstance(node, ast.Assign) and any(
+                  getattr(t, "id", None) == "__version__" for t in node.targets
+              ):
+                  print(node.value.value)
+          PY
+          )
+          echo "tag: $TAG, __version__: $version"
+          if [ -z "$version" ] || [ "${TAG#v}" != "$version" ]; then
+            echo "::error::release tag '$TAG' does not match __version__ '$version'"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: test
+    needs: check-version
+    permissions:
+      contents: read
+    uses: ./.github/workflows/test.yml
+
+  build:
+    name: build and smoke-test
+    needs: [check-version, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: Build the sdist and wheel
+        run: uv build
+      - name: Smoke-test the wheel
+        env:
+          VERSION: ${{ needs.check-version.outputs.version }}
+        run: |
+          ls -l dist
+          test -f "dist/dotenv_stripout-$VERSION-py3-none-any.whl"
+          test -f "dist/dotenv_stripout-$VERSION.tar.gz"
+          venv="$RUNNER_TEMP/smoke"
+          uv venv --python 3.8 "$venv"
+          uv pip install --python "$venv" "dist/dotenv_stripout-$VERSION-py3-none-any.whl"
+          "$venv/bin/dotenv-stripout" --version | grep -F "$VERSION"
+          out=$(printf 'K=v\n' | "$venv/bin/dotenv-stripout")
+          test "$out" = "K="
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: publish to PyPI
+    needs: [check-version, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/dotenv-stripout/${{ needs.check-version.outputs.version }}/
+    permissions:
+      id-token: write # Trusted Publishing (OIDC) and PEP 740 attestations
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          attestations: true
