@@ -42,6 +42,64 @@ jobs:
           PYTHON: ${{ matrix.python }}
         run: uv run --locked --python "$PYTHON" pytest -q
 
+  rust:
+    # The binary must match the Python implementation: the CLI and git tests
+    # run against it, and tests/test_rust_strip.py compares the strippers.
+    name: rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+      - name: cargo fmt
+        run: cargo fmt --check
+      - name: cargo clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: cargo test
+        run: cargo test --locked
+      - name: Build the release binary
+        run: cargo build --locked --release
+      - name: Check the binary size
+        run: |
+          bin=target/release/dotenv-stripout
+          [ -f "$bin" ] || bin="$bin.exe"
+          size=$(wc -c < "$bin")
+          echo "binary size: $size bytes"
+          test "$size" -le 1048576
+      - name: Run the tests against the binary
+        run: |
+          bin="$GITHUB_WORKSPACE/target/release/dotenv-stripout"
+          [ -f "$bin" ] || bin="$bin.exe"
+          DOTENV_STRIPOUT_BIN="$bin" uv run --locked pytest -q \
+            tests/test_rust_strip.py tests/test_cli.py tests/test_e2e.py
+
+  msrv:
+    name: rust (minimum version, 1.75)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build with Rust 1.75
+        run: |
+          rustup toolchain install 1.75 --profile minimal
+          cargo +1.75 build --locked --release
+
   git-floor:
     # Ubuntu 22.04 ships git 2.34.1, the oldest git this release supports.
     name: test (git 2.34, Ubuntu 22.04)
@@ -53,11 +111,11 @@ jobs:
     env:
       UV_PYTHON_PREFERENCE: only-system
     steps:
-      - name: Install git, python3 and curl
+      - name: Install git, python3, curl and a C linker
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            ca-certificates curl git python3
+            ca-certificates curl git python3 gcc libc6-dev
       - name: Check this is the git 2.34 floor
         run: |
           git --version
@@ -68,6 +126,14 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Run tests
         run: uv run --locked --python python3 pytest -q
+      - name: Build the Rust binary
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          "$HOME/.cargo/bin/cargo" build --locked --release
+      - name: Run the CLI and git tests against the binary
+        run: |
+          DOTENV_STRIPOUT_BIN="$PWD/target/release/dotenv-stripout" \
+            uv run --locked --python python3 pytest -q tests/test_cli.py tests/test_e2e.py
 
   lint:
     name: lint (ruff)
@@ -86,7 +152,7 @@ jobs:
         run: uv run --locked --only-group dev ruff format --check
 
   package:
-    name: build and smoke-test the wheel
+    name: build and smoke-test the wheels
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -96,16 +162,28 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - name: Build
+      - name: Build the pure-Python wheel
         run: uv build
-      - name: Smoke-test the wheel on Python 3.8
+      - name: Build the binary wheel
         run: |
-          venv="$RUNNER_TEMP/smoke"
-          uv venv --python 3.8 "$venv"
-          uv pip install --python "$venv" dist/*.whl
-          "$venv/bin/dotenv-stripout" --version
-          out=$(printf 'K=v\nPEM="-----BEGIN X-----\nabc\n-----END X-----"\n' | "$venv/bin/dotenv-stripout")
-          test "$out" = "$(printf 'K=\nPEM=')"
-          # No runtime dependencies: the venv holds only this package.
-          extra=$(uv pip list --python "$venv" --format freeze | grep -v '^dotenv-stripout==' || true)
-          test -z "$extra"
+          # maturin refuses [project.scripts] beside a binary (see pyproject.toml).
+          sed -i '/^\[project.scripts\]/,/^$/d' pyproject.toml
+          uvx maturin build --locked --release --out dist
+          git checkout pyproject.toml
+      - name: Smoke-test both wheels on Python 3.8
+        run: |
+          for wheel in dist/*.whl; do
+            echo "== $wheel"
+            venv="$RUNNER_TEMP/smoke-$(basename "$wheel" .whl)"
+            uv venv --python 3.8 "$venv"
+            uv pip install --python "$venv" "$wheel"
+            "$venv/bin/dotenv-stripout" --version
+            "$venv/bin/python" -m dotenv_stripout --version
+            out=$(printf 'K=v\nPEM="-----BEGIN X-----\nabc\n-----END X-----"\n' | "$venv/bin/dotenv-stripout")
+            test "$out" = "$(printf 'K=\nPEM=')"
+            # No runtime dependencies: the venv holds only this package.
+            extra=$(uv pip list --python "$venv" --format freeze | grep -v '^dotenv-stripout==' || true)
+            test -z "$extra"
+          done
+          # The binary wheel's command is the binary, not a Python launcher.
+          file "$RUNNER_TEMP"/smoke-*linux*/bin/dotenv-stripout | grep -q ELF

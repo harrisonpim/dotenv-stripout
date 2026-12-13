@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from helpers_git import REPO_ROOT, Sandbox, cli_argv, make_sandbox
+from helpers_git import REPO_ROOT, Sandbox, cli_argv, make_sandbox, python_only
 
 from dotenv_stripout import __version__, cli
 
@@ -61,7 +61,12 @@ def test_version(flag: str) -> None:
     proc = run(flag)
     assert proc.returncode == 0
     assert proc.stdout.decode().strip() == "dotenv-stripout " + __version__
-    assert __version__ == "0.2.0"
+    assert __version__ == "0.9.0"
+
+
+def test_rust_and_python_versions_match() -> None:
+    cargo = (REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    assert '\nversion = "%s"\n' % __version__ in cargo
 
 
 @pytest.mark.parametrize(
@@ -90,6 +95,7 @@ def test_help_exits_0() -> None:
         assert command in proc.stdout
 
 
+@python_only
 def test_bare_command_on_a_terminal_shows_help_and_status(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture,
@@ -121,6 +127,7 @@ def test_filter_handles_bytes_crlf_and_no_final_newline() -> None:
     assert proc.stdout == b"A=\r\nB=\r\nC="
 
 
+@python_only
 def test_filter_prints_notices_only_to_a_terminal() -> None:
     out = io.BytesIO()
     err = FakeTTY()
@@ -133,6 +140,7 @@ def test_filter_prints_notices_only_to_a_terminal() -> None:
     assert quiet.getvalue() == ""
 
 
+@python_only
 def test_filter_input_limit_in_process() -> None:
     out, err = io.BytesIO(), io.StringIO()
     assert cli.run_filter(io.BytesIO(b"A=1\n" * 4), out, err, limit=16) == 0
@@ -151,6 +159,7 @@ def test_filter_refuses_input_over_64_mib() -> None:
     assert b"larger than 64 MiB" in proc.stderr
 
 
+@python_only
 def test_filter_fast_path_imports_neither_argparse_nor_subprocess() -> None:
     code = (
         "import sys; sys.path.insert(0, sys.argv.pop(1)); "
@@ -170,6 +179,7 @@ def test_filter_fast_path_imports_neither_argparse_nor_subprocess() -> None:
     assert proc.stderr.decode() == repr((0, []))
 
 
+@python_only
 def test_filter_reports_unwritable_stdout() -> None:
     class Closed(io.BytesIO):
         def write(self, data):  # type: ignore[no-untyped-def]
@@ -183,6 +193,7 @@ def test_filter_reports_unwritable_stdout() -> None:
 # --- python -m dotenv_stripout -----------------------------------------------------
 
 
+@python_only
 def test_python_m_runs_the_cli(tmp_path: Path) -> None:
     env = dict(os.environ, PYTHONPATH=str(REPO_ROOT))
     argv = [sys.executable, "-m", "dotenv_stripout"]
@@ -242,6 +253,7 @@ def test_strip_missing_file_is_an_environment_error(tmp_path: Path) -> None:
     assert b"cannot read" in proc.stderr
 
 
+@python_only
 def test_strip_refuses_large_input(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture
 ) -> None:
@@ -255,6 +267,7 @@ def test_strip_refuses_large_input(
 # --- errors ------------------------------------------------------------------------
 
 
+@python_only
 def test_internal_errors_print_no_traceback_or_values(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ) -> None:
@@ -271,6 +284,7 @@ def test_internal_errors_print_no_traceback_or_values(
     assert "Traceback" not in captured.err
 
 
+@python_only
 def test_git_errors_exit_3(sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch) -> None:
     outside = sandbox.root / "outside"
     outside.mkdir()
@@ -290,6 +304,7 @@ def test_git_missing_exits_3(sandbox: Sandbox) -> None:
     assert b"git is not installed" in proc.stderr
 
 
+@python_only
 def test_old_git_is_refused(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture, sandbox: Sandbox
 ) -> None:

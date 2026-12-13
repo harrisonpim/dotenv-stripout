@@ -9,6 +9,9 @@ mode (-I) on this working tree's package, so git runs the code under test.
 Everything the tests do with git, including in-process calls of install(),
 therefore stays inside the sandbox: the user's real git config is never
 read or written.
+
+With DOTENV_STRIPOUT_BIN set to an executable (the Rust build), the CLI and
+the launcher run that instead, and tests of Python internals are skipped.
 """
 
 from __future__ import annotations
@@ -49,6 +52,9 @@ _SCRUBBED = (
 
 Pathish = Union[str, Path]
 
+BIN = os.environ.get("DOTENV_STRIPOUT_BIN")
+python_only = pytest.mark.skipif(bool(BIN), reason="calls the Python code in-process")
+
 
 def sh_quote(text: str) -> str:
     return "'" + text.replace("'", "'\\''") + "'"
@@ -56,6 +62,8 @@ def sh_quote(text: str) -> str:
 
 def cli_argv(*args: str) -> List[str]:
     """argv that runs the CLI from this working tree."""
+    if BIN:
+        return [BIN] + list(args)
     return [sys.executable, "-I", "-c", RUNNER, str(REPO_ROOT)] + list(args)
 
 

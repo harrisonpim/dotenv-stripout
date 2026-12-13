@@ -85,3 +85,11 @@ exclude = ["*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+# Platform wheels, which CI builds with `maturin build` after deleting
+# [project.scripts] (maturin refuses scripts beside a binary): the Rust binary
+# is the `dotenv-stripout` command, and this package still runs `python -m`.
+[tool.maturin]
+bindings = "bin"
+python-source = "."
+module-name = "dotenv_stripout"

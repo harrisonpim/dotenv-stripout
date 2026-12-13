@@ -15,7 +15,13 @@ import sys
 from pathlib import Path
 
 import pytest
-from helpers_git import Sandbox, make_sandbox, run_in_process, write_launcher
+from helpers_git import (
+    Sandbox,
+    make_sandbox,
+    python_only,
+    run_in_process,
+    write_launcher,
+)
 
 from dotenv_stripout import git as gitmod
 from dotenv_stripout import install as installmod
@@ -681,8 +687,9 @@ def test_template_variants_keep_their_values(sandbox: Sandbox) -> None:
     # nothing installed: check (the teammates' hook) passes
     assert_ok(sandbox.cli("check", cwd=repo))
     sandbox.git("commit", "-q", "--no-verify", "-m", "templates", cwd=repo)
-    result, _, err = run_in_process(installmod.install, cwd=repo, portable=True)
-    assert result == 0, err
+    proc = sandbox.cli("install", "--portable", cwd=repo)
+    err = proc.stderr.decode()
+    assert proc.returncode == 0, err
     assert "renormalize" not in err and "HEAD already contains values" not in err
     for name in TEMPLATES:
         assert sandbox.out("check-attr", "filter", name, cwd=repo).endswith("unset")
@@ -749,6 +756,7 @@ def test_install_advises_restaging_values_in_the_index(sandbox: Sandbox) -> None
     assert (repo / ".env").read_bytes() == DOTENV
 
 
+@python_only
 def test_install_does_not_advise_restaging_what_the_filter_refuses(
     sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
