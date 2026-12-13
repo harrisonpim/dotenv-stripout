@@ -399,10 +399,11 @@ fn blank_or_comment_end(data: &[u8], i: usize) -> usize {
     i
 }
 
-/// The `=` python-dotenv finds after a `KEY:` at `i`: the end of the `=`.
+/// The `=` python-dotenv finds after the `:` at `i` that ended a key: the end
+/// of the `=`.
 ///
-/// python-dotenv takes the longest key (`[^=# \t\n\r\f\v]*`) without
-/// backtracking, then whitespace, then `=`.
+/// python-dotenv's key runs on through the `:`: it takes the longest key
+/// (`[^=# \t\n\r\f\v]*`) without backtracking, then whitespace, then `=`.
 fn python_dotenv_equals(s: &[u8], i: usize) -> Option<usize> {
     let key = skip(s, i, |c| !b"=# \t\n\r\x0b\x0c".contains(&c));
     let at = run_of(s, key, one_space);
@@ -584,10 +585,11 @@ enum Close {
 /// closed). Calls must come with increasing `p`: the file is read once.
 struct Sh<'a> {
     data: &'a [u8],
-    /// Read up to here, in the normal state; None once sh reads no further (a
-    /// syntax error, or a construct the reader does not follow).
+    /// Read up to here, in the normal state; None once the reader stops (at a
+    /// syntax error, or a construct it does not follow).
     pos: Option<usize>,
-    /// Line starts in (lo, hi] are not normal; `hi` may be `usize::MAX`.
+    /// Line starts in (lo, hi] are not normal; `hi` is `usize::MAX` once the
+    /// reader has stopped inside a construct.
     lo: usize,
     hi: usize,
     /// sh's byte before a continued line.
@@ -743,8 +745,9 @@ struct Segment {
     next: usize,
     lf: usize,
     phys: usize,
-    /// It starts its line, and it is the whole line (no segment break).
+    /// It starts its physical line.
     starts_line: bool,
+    /// It is its whole physical line: it starts it, and no segment break ends it.
     whole_line: bool,
 }
 
@@ -785,18 +788,16 @@ fn value_kind(value: &[u8], commented: bool) -> Kind {
     }
 }
 
-/// What `run` knows about an assignment besides where it is.
-#[derive(Default)]
+/// What is known about an assignment besides where it is.
 struct Context {
+    /// It is a commented-out `# KEY=`.
     commented: bool,
     quoted_key: bool,
     /// The line of the keep directive before it, or 0.
     keep: usize,
-    after_break: bool,
-    whole_line: bool,
 }
 
-/// The input minus the ranges passed to `cut`, in order.
+/// The input minus the ranges passed to `cut`, which come in order.
 struct Output {
     bytes: Vec<u8>,
     kept_from: usize,
@@ -816,7 +817,7 @@ impl Output {
     }
 }
 
-/// Line numbers, counted forward from the last position asked about.
+/// Line numbers, counted forward: positions asked about never go back.
 struct Lines {
     counted: usize,
     line: usize,
@@ -844,7 +845,8 @@ impl Closes {
         let slot = &mut self.searches[match quote {
             b'\'' => 0,
             b'"' => 1,
-            _ => 2,
+            b'`' => 2,
+            _ => unreachable!("only quotes open values"),
         }];
         if let Some((from, found)) = *slot {
             if from <= start && found.map_or(true, |found| start <= found) {
@@ -860,15 +862,16 @@ impl Closes {
     }
 }
 
-/// Whether docker and sh read the comments on one physical line as comments.
-#[derive(Default)]
-struct Verdict {
-    /// The line judged.
-    line: Option<usize>,
-    /// Some(false): not comments. None: only if nothing before the comment, up
-    /// to `plain_upto`, lets sh run a command.
-    comments: Option<bool>,
-    plain_upto: usize,
+/// Whether docker and sh read the comments on a physical line as comments.
+#[derive(Clone, Copy, PartialEq)]
+enum Verdict {
+    Comments,
+    NotComments,
+    /// Only if nothing before the comment lets sh run a command; the line has
+    /// been checked for that up to `checked`.
+    UnlessCommand {
+        checked: usize,
+    },
 }
 
 /// One pass over the input, one line segment at a time.
@@ -888,7 +891,12 @@ struct Stripper<'a> {
     /// Where the latest dropped unit ended, and what it was.
     drop_next: Option<(usize, Kind)>,
     closes: Closes,
-    verdict: Verdict,
+    /// The latest physical line judged, and its verdict.
+    verdict: Option<(usize, Verdict)>,
+    /// Something on the current physical line was kept, so its terminator stays.
+    emitted: bool,
+    /// The line of a keep directive waiting for the next line, or 0.
+    keep_pending: usize,
 }
 
 impl<'a> Stripper<'a> {
@@ -907,7 +915,9 @@ impl<'a> Stripper<'a> {
             sh: Sh::new(data, 0),
             drop_next: None,
             closes: Closes::default(),
-            verdict: Verdict::default(),
+            verdict: None,
+            emitted: false,
+            keep_pending: 0,
         }
     }
 
@@ -946,29 +956,39 @@ impl<'a> Stripper<'a> {
             return self.sh.normal(phys);
         }
         let data = self.data;
-        if self.verdict.line != Some(phys) {
-            // docker needs only whitespace before the line's first `#`.
-            let docker_from = if self.bom && phys == 0 { 3 } else { phys };
-            let docker_first = run_of(data, docker_from, docker_space);
-            let comments = if data.get(docker_first) != Some(&b'#') || !self.sh.normal(phys) {
-                Some(false)
-            } else if data.get(skip(data, phys, is_blank)) == Some(&b'#') {
-                Some(true)
-            } else {
-                None
-            };
-            self.verdict = Verdict { line: Some(phys), comments, plain_upto: phys };
-        }
-        // None: sh reads it as a comment only if it starts a word, or if the line
-        // holds nothing that lets a command assign anything.
-        let verdict = &mut self.verdict;
-        if verdict.comments.is_none() && verdict.plain_upto < seg_end {
-            if find_any(upto(data, seg_end), SH_COMMAND_SPECIAL, verdict.plain_upto).is_some() {
-                verdict.comments = Some(false);
+        let verdict = match self.verdict {
+            Some((line, verdict)) if line == phys => verdict,
+            _ => self.judge(phys),
+        };
+        // sh reads a `#` after other text as a comment only if it starts a word,
+        // or if the line holds nothing that lets a command assign anything.
+        let verdict = match verdict {
+            Verdict::UnlessCommand { checked } if checked < seg_end => {
+                if find_any(upto(data, seg_end), SH_COMMAND_SPECIAL, checked).is_some() {
+                    Verdict::NotComments
+                } else {
+                    Verdict::UnlessCommand { checked: seg_end }
+                }
             }
-            verdict.plain_upto = seg_end;
+            verdict => verdict,
+        };
+        self.verdict = Some((phys, verdict));
+        verdict != Verdict::NotComments
+    }
+
+    /// The verdict on the physical line at `phys`, before looking past its start.
+    fn judge(&mut self, phys: usize) -> Verdict {
+        let data = self.data;
+        // docker needs only whitespace before the line's first `#`.
+        let docker_from = if self.bom && phys == 0 { 3 } else { phys };
+        let docker_first = run_of(data, docker_from, docker_space);
+        if data.get(docker_first) != Some(&b'#') || !self.sh.normal(phys) {
+            Verdict::NotComments
+        } else if data.get(skip(data, phys, is_blank)) == Some(&b'#') {
+            Verdict::Comments
+        } else {
+            Verdict::UnlessCommand { checked: phys }
         }
-        verdict.comments != Some(false)
     }
 
     /// Where a value or dropped region from `start` ends, and its notice codes.
@@ -1022,7 +1042,8 @@ impl<'a> Stripper<'a> {
                 continue;
             }
             // Lines inside the region match no rule, so some parser does not see
-            // them: a quote that starts one may open a value of its own.
+            // them: a quote that starts one may open a value of its own, and so,
+            // when `scanning`, may a quote after a separator.
             let found = if walk < end { walk_match(upto(data, end), walk, scanning) } else { None };
             if let Some((found_end, group)) = found {
                 (walk, scanning, invisible) = (found_end, true, true);
@@ -1060,15 +1081,9 @@ impl<'a> Stripper<'a> {
     /// The quotes that may open the value after `sep_end` (none soft), and
     /// whether some parser does not see them, so that it still reads the lines
     /// inside them.
-    fn value_quotes(
-        &self,
-        pos: usize,
-        sep_end: usize,
-        lf: usize,
-        cx: &Context,
-    ) -> (Vec<Opener>, bool) {
+    fn value_quotes(&self, seg: &Segment, sep_end: usize, cx: &Context) -> (Vec<Opener>, bool) {
         let data = self.data;
-        let line = upto(data, lf);
+        let (pos, line) = (seg.pos, upto(data, seg.lf));
         let mut openers = Vec::new();
         if let Some(at) = quote_after_space(line, sep_end) {
             openers.push(Opener { at, soft: false });
@@ -1081,15 +1096,16 @@ impl<'a> Stripper<'a> {
             }
         }
         // Quotes some parser does not see: in a comment, after `:` (python-dotenv),
-        // a quoted key (npm dotenv), a latin-1 BOM, a segment break, whitespace
+        // a quoted key (npm dotenv), after a BOM (which a latin-1 reader sees as
+        // three characters), after a segment break, whitespace
         // other than spaces and tabs (python-dotenv stops at a CR), a line ending
         // in `:` (npm dotenv), or a backtick (python-dotenv).
         let invisible = cx.commented
             || openers.first().is_some_and(|first| {
                 colon
                     || cx.quoted_key
-                    || cx.after_break
-                    || (pos == 3 && data.starts_with(BOM))
+                    || !seg.starts_line
+                    || (pos == 3 && self.bom)
                     || data[first.at] == b'`'
                     || !is_blank_only(slice(data, sep_end, first.at))
                     || after_empty_colon(data, pos)
@@ -1126,17 +1142,10 @@ impl<'a> Stripper<'a> {
     }
 
     /// Keep the line through its separator and drop the value.
-    fn assignment(
-        &mut self,
-        pos: usize,
-        sep_end: usize,
-        key: &str,
-        lf: usize,
-        cx: Context,
-    ) -> usize {
-        let data = self.data;
+    fn assignment(&mut self, seg: &Segment, sep_end: usize, key: &str, cx: Context) -> usize {
+        let (data, pos, lf) = (self.data, seg.pos, seg.lf);
         let line = upto(data, lf);
-        let (openers, invisible) = self.value_quotes(pos, sep_end, lf, &cx);
+        let (openers, invisible) = self.value_quotes(seg, sep_end, &cx);
         // A `-----BEGIN ` in the key is not looked for: the key would stay but
         // its `-----END ` line would not, so a second pass would differ.
         let (end, codes) = if !openers.is_empty()
@@ -1157,7 +1166,7 @@ impl<'a> Stripper<'a> {
         if cx.keep > 0 {
             // Judged on the line alone: the kept bytes are the only value bytes
             // left, and a second pass must read them the same way.
-            if end == lf && cx.whole_line && sh_reads_line_alone(data, pos, lf) {
+            if end == lf && seg.whole_line && sh_reads_line_alone(data, pos, lf) {
                 return (lf + 1).min(self.n);
             }
             self.notice(cx.keep, Code::KeepMultiline, Some(key));
@@ -1182,18 +1191,18 @@ impl<'a> Stripper<'a> {
     /// that may open it (soft). `first` is as for `drop`.
     fn region_openers(&self, seg: &Segment, first: Option<usize>) -> Option<Vec<Opener>> {
         let data = self.data;
-        let segment = upto(data, seg.end);
-        let at = drop_trigger(segment, seg.pos)?;
+        let bounded = upto(data, seg.end);
+        let at = drop_trigger(bounded, seg.pos)?;
         let quote = first.and_then(|first| line_start_quote(data, seg.pos, first, seg.end));
         let openers: Vec<Opener> = quote.map(|at| Opener { at, soft: true }).into_iter().collect();
         // A segment that looks like `KEY=` to some parser (`@@@="..."`,
         // `1KEY: "..."`) keeps the rest of the physical line as its value for
         // parsers that do not break the line here.
-        let sep = first.and(find_any(segment, b"=:", at));
+        let sep = first.and(find_any(bounded, b"=:", at));
         let mid_line = seg.next <= seg.lf;
         let opens = !openers.is_empty()
-            || find(segment, BEGIN, at, seg.end).is_some()
-            || sep.is_some_and(|sep| mid_line || quote_after_separator(segment, sep));
+            || find(bounded, BEGIN, at, seg.end).is_some()
+            || sep.is_some_and(|sep| mid_line || quote_after_separator(bounded, sep));
         opens.then_some(openers)
     }
 
@@ -1201,13 +1210,7 @@ impl<'a> Stripper<'a> {
     ///
     /// `first` is its first non-blank byte, or None for a comment line, where no
     /// parser reads quotes.
-    fn drop(
-        &mut self,
-        seg: &Segment,
-        emitted: bool,
-        first: Option<usize>,
-        mut code: Code,
-    ) -> usize {
+    fn drop(&mut self, seg: &Segment, first: Option<usize>, mut code: Code) -> usize {
         let data = self.data;
         let pos = seg.pos;
         let mut codes = Vec::new();
@@ -1230,7 +1233,7 @@ impl<'a> Stripper<'a> {
         }
         // After a kept segment the terminator stays, so the next line still
         // starts a line and a second pass reads the same.
-        self.cut(pos, if emitted { term_start } else { term_end });
+        self.cut(pos, if self.emitted { term_start } else { term_end });
         // Back-to-back dropped units are one finding, with the first one's notice.
         if self.drop_next != Some((pos, kind)) {
             let line = self.line_at(pos);
@@ -1253,38 +1256,23 @@ impl<'a> Stripper<'a> {
         if !self.bom && (data.starts_with(b"\xff\xfe") || data.starts_with(b"\xfe\xff")) {
             self.notice(1, Code::Utf16, None);
         }
-        let mut keep_line = 0; // a keep directive waiting for its line
         while pos < n {
             let lf = find_byte(data, b'\n', pos).unwrap_or(n);
-            let cend = if pos < lf && lf < n && data[lf - 1] == b'\r' { lf - 1 } else { lf };
             // sh and docker see the BOM as part of the first line, and a copied
             // BOM counts as kept content: no later segment may be glued onto it.
             let phys = if self.bom && pos == 3 { 0 } else { pos };
+            self.emitted = phys != pos;
             let line_start = pos;
-            // Something on this line was kept, so its terminator must stay.
-            let mut emitted = phys != pos;
             loop {
-                let brk = if self.segmented {
-                    (pos..cend).find(|&i| segment_break(upto(data, cend), i) > 0)
-                } else {
-                    None
-                };
-                let (end, next) = match brk {
-                    Some(at) => (at, at + segment_break(upto(data, cend), at)),
-                    None => (cend, lf + 1),
-                };
-                let starts_line = pos == line_start;
-                let whole_line = starts_line && brk.is_none();
-                let seg = Segment { pos, end, next, lf, phys, starts_line, whole_line };
-                let keep = std::mem::take(&mut keep_line);
-                pos = self.segment(&seg, &mut emitted, keep, &mut keep_line);
+                let seg = self.next_segment(pos, line_start, phys, lf);
+                pos = self.segment(&seg);
                 if pos > lf || pos >= n {
                     break;
                 }
             }
         }
-        if keep_line > 0 {
-            self.notice(keep_line, Code::KeepUnused, None);
+        if self.keep_pending > 0 {
+            self.notice(self.keep_pending, Code::KeepUnused, None);
         }
         StripResult {
             output: self.out.finish(data),
@@ -1293,62 +1281,69 @@ impl<'a> Stripper<'a> {
         }
     }
 
-    /// Strip one segment; return where reading continues. `keep` is the line of
-    /// a keep directive just above, or 0; a keep directive here sets `keep_line`.
-    fn segment(
-        &mut self,
-        seg: &Segment,
-        emitted: &mut bool,
-        keep: usize,
-        keep_line: &mut usize,
-    ) -> usize {
-        let segment = upto(self.data, seg.end);
-        let first = skip(segment, seg.pos, is_blank);
-        if keep > 0 && assignment_match(segment, seg.pos).is_none() {
+    /// The segment at `pos`, on the physical line that starts at `line_start`
+    /// (`phys` before a BOM) and ends at `lf`.
+    fn next_segment(&self, pos: usize, line_start: usize, phys: usize, lf: usize) -> Segment {
+        let data = self.data;
+        let n = self.n;
+        // The line's content ends before a CRLF's CR.
+        let cend = if line_start < lf && lf < n && data[lf - 1] == b'\r' { lf - 1 } else { lf };
+        let line = upto(data, cend);
+        let brk =
+            if self.segmented { (pos..cend).find(|&i| segment_break(line, i) > 0) } else { None };
+        let (end, next) = match brk {
+            Some(at) => (at, at + segment_break(line, at)),
+            None => (cend, lf + 1),
+        };
+        let starts_line = pos == line_start;
+        let whole_line = starts_line && brk.is_none();
+        Segment { pos, end, next, lf, phys, starts_line, whole_line }
+    }
+
+    /// Strip one segment; return where reading continues.
+    fn segment(&mut self, seg: &Segment) -> usize {
+        let keep = std::mem::take(&mut self.keep_pending);
+        let bounded = upto(self.data, seg.end);
+        let first = skip(bounded, seg.pos, is_blank);
+        if keep > 0 && assignment_match(bounded, seg.pos).is_none() {
             self.notice(keep, Code::KeepUnused, None);
         }
         if first == seg.end {
-            *emitted = true;
+            self.emitted = true;
             return seg.next;
         }
         if self.data[first] == b'#' {
-            return self.comment(seg, emitted, keep_line);
+            return self.comment(seg);
         }
-        let Some((sep_end, key, quoted_key)) = assignment_match(segment, seg.pos) else {
-            return self.drop(seg, *emitted, Some(first), Code::DroppedLine);
+        let Some((sep_end, key, quoted_key)) = assignment_match(bounded, seg.pos) else {
+            return self.drop(seg, Some(first), Code::DroppedLine);
         };
         let key = String::from_utf8_lossy(key);
-        let cx = Context {
-            commented: false,
-            quoted_key,
-            keep,
-            after_break: !seg.starts_line,
-            whole_line: seg.whole_line,
-        };
-        self.assignment(seg.pos, sep_end, &key, seg.lf, cx)
+        let cx = Context { commented: false, quoted_key, keep };
+        self.assignment(seg, sep_end, &key, cx)
     }
 
     /// A segment that starts with `#`: a commented-out assignment, a comment to
     /// keep (or the keep directive), or a line that sh or docker would not read
     /// as a comment, which is dropped.
-    fn comment(&mut self, seg: &Segment, emitted: &mut bool, keep_line: &mut usize) -> usize {
-        let segment = upto(self.data, seg.end);
-        let comment = comment_match(segment, seg.pos);
+    fn comment(&mut self, seg: &Segment) -> usize {
+        let bounded = upto(self.data, seg.end);
+        let comment = comment_match(bounded, seg.pos);
         if let Comment::Assignment(sep_end, key) = comment {
             let key = String::from_utf8_lossy(key);
-            let cx = Context { commented: true, ..Context::default() };
-            return self.assignment(seg.pos, sep_end, &key, seg.lf, cx);
+            let cx = Context { commented: true, quoted_key: false, keep: 0 };
+            return self.assignment(seg, sep_end, &key, cx);
         }
-        if find(segment, BEGIN, seg.pos, seg.end).is_some() {
-            return self.drop(seg, *emitted, None, Code::DroppedLine);
+        if find(bounded, BEGIN, seg.pos, seg.end).is_some() {
+            return self.drop(seg, None, Code::DroppedLine);
         }
         if !self.comment_survives(seg.pos, seg.phys, seg.end) {
-            return self.drop(seg, *emitted, None, Code::NotAComment);
+            return self.drop(seg, None, Code::NotAComment);
         }
         if comment == Comment::Keep && seg.whole_line {
-            *keep_line = self.line_at(seg.pos);
+            self.keep_pending = self.line_at(seg.pos);
         } else {
-            *emitted = true;
+            self.emitted = true;
         }
         seg.next
     }
@@ -1388,7 +1383,8 @@ mod tests {
         needle.iter().all(|byte| rest.any(|c| c == byte))
     }
 
-    /// The contract every output keeps: idempotent, a subsequence of the input.
+    /// The contract every output keeps: unchanged exactly when nothing was
+    /// found, idempotent, and a subsequence of the input.
     fn assert_contract(data: &[u8]) {
         let result = strip(data);
         assert_eq!(result.output == data, result.findings.is_empty(), "{data:?}");
