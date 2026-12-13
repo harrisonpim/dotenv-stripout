@@ -1,0 +1,9 @@
+{
+  "name": "dotenv-stripout-differential",
+  "private": true,
+  "description": "Test-only helper: parses .env inputs with npm dotenv for tests/test_differential.py",
+  "license": "MIT",
+  "dependencies": {
+    "dotenv": "18.0.10"
+  }
+}

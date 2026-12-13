@@ -1,0 +1,9 @@
+- id: dotenv-stripout
+  name: dotenv-stripout
+  description: "Fail the commit if a staged .env file still holds values. Reads the index, never prints values."
+  entry: dotenv-stripout check --staged
+  language: python
+  pass_filenames: false
+  always_run: true
+  stages: [pre-commit]
+  minimum_pre_commit_version: "3.2.0"

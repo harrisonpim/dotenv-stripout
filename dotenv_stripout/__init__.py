@@ -1,5 +1,3 @@
-"""
-Strip secrets from .env files
-"""
+"""A git filter that strips the values from committed .env files."""
 
-__version__ = "0.1.3"
+__version__ = "0.2.0"

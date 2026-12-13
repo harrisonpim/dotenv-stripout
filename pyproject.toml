@@ -1,27 +1,87 @@
 [build-system]
-requires = ["flit_core >=2,<4"]
+requires = ["flit_core >=3.4,<4"]
 build-backend = "flit_core.buildapi"
 
-[tool.flit.metadata]
-module = "dotenv_stripout"
-dist-name = "dotenv-stripout"
-author = "Harrison Pim"
-author-email = "hello@harrisonpim.com"
-home-page = "https://github.com/harrisonpim/dotenv-stripout"
-description-file = "README.md"
-classifiers = ["License :: OSI Approved :: MIT License"]
-requires-python = ">=3.6"
-requires = [
-    "typer>=0.3.2"
+[project]
+name = "dotenv-stripout"
+dynamic = ["version", "description"]
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+authors = [{ name = "Harrison Pim", email = "hello@harrisonpim.com" }]
+keywords = ["dotenv", "env", "git", "filter", "secrets", "gitattributes"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Security",
+    "Topic :: Software Development :: Version Control :: Git",
 ]
+# No runtime dependencies, on purpose: the clean filter runs on every
+# `git add` of a .env file and must start fast and never break on an upgrade.
+dependencies = []
 
-[tool.flit.metadata.requires-extra]
+[project.urls]
+Homepage = "https://github.com/harrisonpim/dotenv-stripout"
+Issues = "https://github.com/harrisonpim/dotenv-stripout/issues"
+
+[project.scripts]
+dotenv-stripout = "dotenv_stripout.cli:main"
+
+[dependency-groups]
 dev = [
-    "black>=19.10b0",
-    "flake8>=3.8.1",
-    "isort>=4.3.21",
-    "pytest>=6.2.4",
+    "pytest",
+    "hypothesis",
+    "python-dotenv",
+    "ruff",
 ]
 
-[tool.flit.scripts]
-dotenv-stripout = "dotenv_stripout.cli:cli"
+[tool.flit.module]
+name = "dotenv_stripout"
+
+[tool.flit.sdist]
+include = [
+    "CONTRIBUTING.md",
+    "tests/",
+]
+# flit_core 3.4 has no recursive (**) globs, so list the cache dirs one level at a time.
+exclude = [
+    "tests/differential/node_modules",
+    "tests/__pycache__",
+    "tests/*/__pycache__",
+]
+
+[tool.ruff]
+line-length = 88
+target-version = "py38"
+extend-exclude = ["tests/differential/node_modules"]
+
+[tool.ruff.lint]
+# Runtime code supports Python 3.8, so annotations use `typing` (List, Tuple,
+# Optional) rather than PEP 585/604 builtins; `__slots__` follow field order;
+# %-formatting is fine.
+ignore = ["UP006", "UP007", "UP031", "UP035", "UP045", "RUF023"]
+
+[tool.ruff.lint.per-file-ignores]
+# Fail closed: the entry points catch every exception so that no traceback
+# (which could show file contents) ever reaches git's stderr.
+"dotenv_stripout/cli.py" = ["BLE001"]
+"dotenv_stripout/__main__.py" = ["BLE001"]
+
+[tool.ruff.format]
+# Code blocks in the docs are laid out by hand.
+exclude = ["*.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

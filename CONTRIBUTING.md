@@ -1,43 +1,31 @@
 # Contributing
 
-Contributions to the project are very welcome! Before proceeding, make sure you take a look at the project's [code of conduct](CODE_OF_CONDUCT.md).
-
-If you notice a bug or want to see a new feature in the package, [create a new issue](https://github.com/harrisonpim/dotenv-stripout/issues/new) describing what's wrong in the current version.
-
-If you can't make the change yourself, that's all you need to do!
-
-If you can make the change, follow the instructions for setting up a local development version of the package and contributing changes.
+Issues and pull requests are welcome. Please read the [code of conduct](CODE_OF_CONDUCT.md).
 
 ## Setup
 
-Dotenv-stripout is packaged with [Flit](https://flit.readthedocs.io/en/latest/), and orchestrated with Make.
+You need [uv](https://docs.astral.sh/uv/) and git 2.34+. Node.js is optional: it runs the npm dotenv differential tests.
 
-To install a symlinked version of the package for local development, run
-
-```shell
-make setup
+```sh
+uv sync
+npm ci --prefix tests/differential   # optional
 ```
 
-## Contributing changes
+The package supports Python 3.8+ and uses only the standard library. Keep it that way.
 
-First, create a local feature branch for your change, with a descriptive name.
+## Tests
 
-Make your changes locally, and commit them to your local branch.
-
-When you're satisfied with your implementation of the changes, and [the tests are passing](#testing) push your local branch to github and create a new pull request. Write a short description of the fix, and link the PR to the original issue.
-
-When the PR has been discussed and approved, you can merge it into the `main` branch and, if appropriate, [release a new version](#releasing) of the package.
-
-### Testing
-
-To run the tests locally, run
-
-```shell
-make test
+```sh
+uv run pytest -q
+uv run --python 3.8 pytest -q
+uv run ruff check && uv run ruff format
 ```
+
+- The corpus is in `tests/corpus/`: each `<name>.env` must strip to exactly `<name>.expected`. When you change how stripping works, add a case and write both files by hand, never by running the stripper.
+- Tests that run git must point `HOME`, `XDG_CONFIG_HOME` and `GIT_CONFIG_GLOBAL` at a temporary directory and set `GIT_CONFIG_NOSYSTEM=1`, as the existing ones do. They must never touch your real git config.
 
 ## Releasing
 
-New versions of dotenv-stripout are published to pypi by [a github action](.github/workflows/publish.yml) whenever new a new [release](https://github.com/harrisonpim/dotenv-stripout/releases) is created.
-
-Dotenv-stripout uses [semantic versioning](https://semver.org/).
+1. Bump `__version__` in `dotenv_stripout/__init__.py`.
+2. Tag the commit with the bare version (for example `0.2.0`) and push the tag.
+3. Create a GitHub release from the tag. `.github/workflows/publish.yml` runs the tests and publishes to PyPI through Trusted Publishing.

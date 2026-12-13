@@ -1,0 +1,9 @@
+# Storefront
+VITE_CURRENCY_SYMBOL=
+# Checkout
+USERNAME_REGEX=
+# Passwords
+DB_PASSWORD=
+API_SECRET=
+# Shipping
+SHIP_FROM=
