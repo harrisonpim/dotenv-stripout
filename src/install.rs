@@ -805,7 +805,7 @@ fn stale_paths(repo: &Repo) -> Result<Vec<Vec<u8>>, Error> {
             !f.messages.is_empty()
                 && f.entry.stage == 0
                 && !f.entry.skip_worktree
-                && !f.kinds.iter().any(|k| k == "unreadable" || k == "too_large")
+                && !f.unfilterable
         })
         .map(|f| f.entry)
         .collect();

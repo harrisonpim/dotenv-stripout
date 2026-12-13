@@ -2,19 +2,97 @@
 
 use std::collections::HashMap;
 
-/// kind: "value", "commented_value", "dropped_line", "private_key_block" or "whitespace"
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
     pub line: usize,
-    pub kind: &'static str,
+    pub kind: Kind,
     pub key: Option<String>,
+}
+
+/// What a finding removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Value,
+    CommentedValue,
+    Whitespace,
+    DroppedLine,
+    PrivateKeyBlock,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Value => "value",
+            Kind::CommentedValue => "commented_value",
+            Kind::Whitespace => "whitespace",
+            Kind::DroppedLine => "dropped_line",
+            Kind::PrivateKeyBlock => "private_key_block",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
     pub line: usize,
-    pub code: &'static str,
+    pub code: Code,
     pub message: String,
+}
+
+/// Why a notice was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Code {
+    Utf16,
+    DroppedLine,
+    NotAComment,
+    PrivateKeyBlock,
+    UnterminatedQuote,
+    PemUnterminated,
+    Continuation,
+    KeepMultiline,
+    KeepUnused,
+}
+
+impl Code {
+    pub fn name(self) -> &'static str {
+        match self {
+            Code::Utf16 => "utf16",
+            Code::DroppedLine => "dropped_line",
+            Code::NotAComment => "not_a_comment",
+            Code::PrivateKeyBlock => "private_key_block",
+            Code::UnterminatedQuote => "unterminated_quote",
+            Code::PemUnterminated => "pem_unterminated",
+            Code::Continuation => "continuation",
+            Code::KeepMultiline => "keep_multiline",
+            Code::KeepUnused => "keep_unused",
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Code::Utf16 => "file looks like UTF-16; save it as UTF-8",
+            Code::DroppedLine => "unrecognised line removed",
+            Code::NotAComment => {
+                "comment removed: sh or docker may read it as part of a value or command \
+                 (an open quote, or shell syntax earlier in the file)"
+            }
+            Code::PrivateKeyBlock => "private key block removed",
+            Code::UnterminatedQuote => {
+                "quote is never closed; removed everything to the end of the file"
+            }
+            Code::PemUnterminated => {
+                "private key block has no -----END line; removed everything to the end of the file"
+            }
+            Code::Continuation => {
+                "value continues onto the next line (trailing backslash); removed those lines too"
+            }
+            Code::KeepMultiline => {
+                "keep directive ignored: the value spans several lines, or sh would not \
+                 read the line on its own (an unclosed quote, or shell syntax such as \
+                 ${VAR:-x})"
+            }
+            Code::KeepUnused => "keep directive is not followed by an assignment; ignored",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -23,33 +101,6 @@ pub struct StripResult {
     pub findings: Vec<Finding>,
     pub notices: Vec<Notice>,
 }
-
-const MESSAGES: [(&str, &str); 9] = [
-    ("utf16", "file looks like UTF-16; save it as UTF-8"),
-    ("dropped_line", "unrecognised line removed"),
-    (
-        "not_a_comment",
-        "comment removed: sh or docker may read it as part of a value or command \
-         (an open quote, or shell syntax earlier in the file)",
-    ),
-    ("private_key_block", "private key block removed"),
-    ("unterminated_quote", "quote is never closed; removed everything to the end of the file"),
-    (
-        "pem_unterminated",
-        "private key block has no -----END line; removed everything to the end of the file",
-    ),
-    (
-        "continuation",
-        "value continues onto the next line (trailing backslash); removed those lines too",
-    ),
-    (
-        "keep_multiline",
-        "keep directive ignored: the value spans several lines, or sh would not \
-         read the line on its own (an unclosed quote, or shell syntax such as \
-         ${VAR:-x})",
-    ),
-    ("keep_unused", "keep directive is not followed by an assignment; ignored"),
-];
 
 const BOM: &[u8] = b"\xef\xbb\xbf";
 const BEGIN: &[u8] = b"-----BEGIN ";
@@ -709,8 +760,8 @@ struct Stripper<'a> {
     segmented: bool,
     sh: Sh<'a>,
     bom: bool,
-    drop_next: Option<usize>,
-    drop_kind: &'static str,
+    /// Where the latest dropped unit ended, and what it was.
+    drop_next: Option<(usize, Kind)>,
     /// quote -> (searched from, found at)
     closes: HashMap<u8, (usize, Option<usize>)>,
     verdict_line: Option<usize>,
@@ -736,7 +787,6 @@ impl<'a> Stripper<'a> {
             sh: Sh::new(data, 0),
             bom: data.starts_with(BOM),
             drop_next: None,
-            drop_kind: "",
             closes: HashMap::new(),
             verdict_line: None,
             verdict: None,
@@ -759,9 +809,8 @@ impl<'a> Stripper<'a> {
         self.counted_line
     }
 
-    fn notice(&mut self, line: usize, code: &'static str, key: Option<&str>) {
-        let entry = MESSAGES.iter().find(|(name, _)| *name == code);
-        let message = entry.map_or("", |(_, message)| message);
+    fn notice(&mut self, line: usize, code: Code, key: Option<&str>) {
+        let message = code.message();
         let message = match key {
             Some(key) => format!("{key}: {message}"),
             None => message.to_string(),
@@ -845,7 +894,7 @@ impl<'a> Stripper<'a> {
         lf: usize,
         mut pending: Vec<(usize, bool)>,
         reading: Reading,
-    ) -> (usize, Vec<&'static str>) {
+    ) -> (usize, Vec<Code>) {
         let Reading { continues, mut invisible, comment, mut scanning } = reading;
         let data = self.data;
         let (mut end, mut codes) = (lf, Vec::new());
@@ -858,7 +907,7 @@ impl<'a> Stripper<'a> {
                 let close = match self.close_quote(quote, opener + 1) {
                     Some(close) => close,
                     None if !soft => {
-                        codes.push("unterminated_quote");
+                        codes.push(Code::UnterminatedQuote);
                         return (self.last, codes);
                     }
                     // Those regexes backtrack to the last matching quote, and
@@ -898,7 +947,7 @@ impl<'a> Stripper<'a> {
             }
             if let Some(begin) = find(data, BEGIN, scan, end) {
                 let Some(stop) = find(data, END, begin + BEGIN.len(), self.n) else {
-                    codes.push("pem_unterminated");
+                    codes.push(Code::PemUnterminated);
                     return (self.last, codes);
                 };
                 scan = stop + END.len();
@@ -912,8 +961,8 @@ impl<'a> Stripper<'a> {
                 // sh does not continue a ` #` comment, and dotenv parsers never do.
                 && !(end == lf && sh_reads_line_alone(data, start, lf))
             {
-                if !codes.contains(&"continuation") {
-                    codes.push("continuation");
+                if !codes.contains(&Code::Continuation) {
+                    codes.push(Code::Continuation);
                 }
                 scan = end;
                 end = line_end(data, end + 1);
@@ -982,7 +1031,7 @@ impl<'a> Stripper<'a> {
             if end == lf && cx.whole_line && sh_reads_line_alone(data, pos, lf) {
                 return (lf + 1).min(self.n);
             }
-            self.notice(cx.keep, "keep_multiline", Some(key));
+            self.notice(cx.keep, Code::KeepMultiline, Some(key));
         }
         let (term_start, term_end) = self.terminator(end, sep_end);
         if term_start == sep_end && codes.is_empty() {
@@ -996,13 +1045,13 @@ impl<'a> Stripper<'a> {
             self.cut(sep_end, term_start);
             let value = slice(data, sep_end, term_start);
             let kind = if find(value, BEGIN, 0, value.len()).is_some() {
-                "private_key_block"
+                Kind::PrivateKeyBlock
             } else if is_blank_only(value) {
-                "whitespace"
+                Kind::Whitespace
             } else if cx.commented {
-                "commented_value"
+                Kind::CommentedValue
             } else {
-                "value"
+                Kind::Value
             };
             let key = Some(key.to_string());
             self.findings.push(Finding { line, kind, key });
@@ -1019,13 +1068,13 @@ impl<'a> Stripper<'a> {
         seg: &Segment,
         emitted: bool,
         first: Option<usize>,
-        mut code: &'static str,
+        mut code: Code,
     ) -> usize {
         let data = self.data;
         let (pos, segment) = (seg.pos, upto(data, seg.end));
         let mut codes = Vec::new();
         let (mut term_start, mut term_end) = (seg.end, seg.next);
-        let mut kind = "dropped_line";
+        let mut kind = Kind::DroppedLine;
         if let Some(at) = drop_trigger(segment, pos) {
             let mut openers = Vec::new();
             if let Some(quote) = first.and_then(|first| line_start_quote(data, pos, first, seg.end))
@@ -1051,8 +1100,8 @@ impl<'a> Stripper<'a> {
                 codes = extra;
                 (term_start, term_end) = self.terminator(end, pos);
                 if find(data, BEGIN, pos, term_start).is_some() {
-                    kind = "private_key_block";
-                    code = kind;
+                    kind = Kind::PrivateKeyBlock;
+                    code = Code::PrivateKeyBlock;
                 }
             }
         }
@@ -1060,7 +1109,7 @@ impl<'a> Stripper<'a> {
         // starts a line and a second pass reads the same.
         self.cut(pos, if emitted { term_start } else { term_end });
         // Back-to-back dropped units are one finding, with the first one's notice.
-        if Some(pos) != self.drop_next || kind != self.drop_kind {
+        if self.drop_next != Some((pos, kind)) {
             let line = self.line_at(pos);
             self.findings.push(Finding { line, kind, key: None });
             self.notice(line, code, None);
@@ -1071,7 +1120,7 @@ impl<'a> Stripper<'a> {
                 self.notice(line, extra, None);
             }
         }
-        (self.drop_next, self.drop_kind) = (Some(term_end), kind);
+        self.drop_next = Some((term_end, kind));
         term_end
     }
 
@@ -1079,7 +1128,7 @@ impl<'a> Stripper<'a> {
         let (data, n, bom) = (self.data, self.n, self.bom);
         let mut pos = if bom { 3 } else { 0 };
         if !bom && (data.starts_with(b"\xff\xfe") || data.starts_with(b"\xfe\xff")) {
-            self.notice(1, "utf16", None);
+            self.notice(1, Code::Utf16, None);
         }
         let mut keep_line = 0; // a keep directive waiting for its line
         while pos < n {
@@ -1105,7 +1154,7 @@ impl<'a> Stripper<'a> {
                 let segment = upto(data, seg.end);
                 let first = skip(segment, pos, is_blank);
                 if keep > 0 && assignment_match(segment, pos).is_none() {
-                    self.notice(keep, "keep_unused", None);
+                    self.notice(keep, Code::KeepUnused, None);
                 }
                 if first == seg.end {
                     (pos, emitted) = (seg.next, true);
@@ -1116,9 +1165,9 @@ impl<'a> Stripper<'a> {
                         let cx = Context { commented: true, ..Context::default() };
                         pos = self.assignment(pos, sep_end, &key, lf, cx);
                     } else if find(segment, BEGIN, pos, seg.end).is_some() {
-                        pos = self.drop(&seg, emitted, None, "dropped_line");
+                        pos = self.drop(&seg, emitted, None, Code::DroppedLine);
                     } else if !self.comment_survives(pos, phys, seg.end) {
-                        pos = self.drop(&seg, emitted, None, "not_a_comment");
+                        pos = self.drop(&seg, emitted, None, Code::NotAComment);
                     } else if comment == Comment::Keep && pos == line_start && brk.is_none() {
                         keep_line = self.line_at(pos);
                         pos = seg.next;
@@ -1136,7 +1185,7 @@ impl<'a> Stripper<'a> {
                     };
                     pos = self.assignment(pos, sep_end, &key, lf, cx);
                 } else {
-                    pos = self.drop(&seg, emitted, Some(first), "dropped_line");
+                    pos = self.drop(&seg, emitted, Some(first), Code::DroppedLine);
                 }
                 if pos > lf || pos >= n {
                     break;
@@ -1144,7 +1193,7 @@ impl<'a> Stripper<'a> {
             }
         }
         if keep_line > 0 {
-            self.notice(keep_line, "keep_unused", None);
+            self.notice(keep_line, Code::KeepUnused, None);
         }
         let rest = slice(data, self.kept_from, n);
         self.out.extend_from_slice(rest);
@@ -1174,11 +1223,11 @@ mod tests {
 
     fn findings(data: &[u8]) -> Vec<(usize, &'static str, Option<String>)> {
         let result = strip(data);
-        result.findings.into_iter().map(|f| (f.line, f.kind, f.key)).collect()
+        result.findings.into_iter().map(|f| (f.line, f.kind.name(), f.key)).collect()
     }
 
     fn codes(data: &[u8]) -> Vec<&'static str> {
-        strip(data).notices.into_iter().map(|n| n.code).collect()
+        strip(data).notices.into_iter().map(|n| n.code.name()).collect()
     }
 
     fn is_subsequence(needle: &[u8], haystack: &[u8]) -> bool {
@@ -1208,7 +1257,7 @@ mod tests {
     fn plain_assignment() {
         let expected = StripResult {
             output: b"A=\n".to_vec(),
-            findings: vec![Finding { line: 1, kind: "value", key: Some("A".into()) }],
+            findings: vec![Finding { line: 1, kind: Kind::Value, key: Some("A".into()) }],
             notices: vec![],
         };
         assert_eq!(strip(b"A=1\n"), expected);
@@ -1250,7 +1299,7 @@ mod tests {
         let message = "API_TOKEN: quote is never closed; removed everything to the end of the file";
         assert_eq!(
             result.notices,
-            [Notice { line: 1, code: "unterminated_quote", message: message.into() }]
+            [Notice { line: 1, code: Code::UnterminatedQuote, message: message.into() }]
         );
     }
 
