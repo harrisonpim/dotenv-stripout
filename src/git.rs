@@ -621,7 +621,7 @@ pub fn home_dir() -> Option<PathBuf> {
         }
         let drive = env::var_os("HOMEDRIVE")?;
         let path = env::var_os("HOMEPATH")?;
-        let mut home = OsString::from(drive);
+        let mut home = drive;
         home.push(path);
         Some(PathBuf::from(home))
     }

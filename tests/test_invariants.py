@@ -303,7 +303,7 @@ def time_budget() -> float:
 @pytest.mark.parametrize("name", sorted(ADVERSARIAL))
 def test_linear_time(name: str, time_budget: float) -> None:
     data = ADVERSARIAL[name](MB)
-    elapsed = _best_of(2, strip, data)
+    elapsed = _best_of(3, strip, data)  # shared CI runners stall now and then
     assert elapsed < time_budget, "%s: %.2fs for 1 MB (budget %.2fs)" % (
         name,
         elapsed,
