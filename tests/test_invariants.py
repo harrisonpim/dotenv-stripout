@@ -300,13 +300,15 @@ def _per_line_loop(data: bytes) -> None:
 
 @pytest.fixture(scope="module")
 def time_budget() -> float:
-    """1 s per MB, scaled up on slower interpreters and machines.
+    """2 s per MB, scaled up on slower interpreters and machines.
 
-    The slowest inputs (2-byte dropped units such as `\\r"`) take about 0.6 s
-    on CPython 3.13 and 0.95 s on 3.8 on an Apple M-series laptop, where the
-    budget is 1 s and about 1.5 s.
+    The slowest input (continued_comments) takes about 1.0 s on CPython 3.13
+    and 1.3 s on 3.8 on an Apple M-series laptop, where the budget is about
+    2.2 s and 3 s. Shared CI runners run it up to half as fast again, relative
+    to the loop. A quadratic blowup on 1 MB takes minutes; test_linear_scaling
+    catches gentler growth.
     """
-    return max(1.0, 12 * _best_of(3, _per_line_loop, b"#\n" * (MB // 2)))
+    return max(2.0, 24 * _best_of(3, _per_line_loop, b"#\n" * (MB // 2)))
 
 
 @pytest.mark.parametrize("name", sorted(ADVERSARIAL))
