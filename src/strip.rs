@@ -9,8 +9,6 @@
 //! assert_eq!(result.findings[0].key.as_deref(), Some("API_KEY"));
 //! ```
 
-use std::collections::HashMap;
-
 /// Something `strip` removed, on a 1-based line. `key` names the assignment
 /// whose value it was, if any.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,7 +124,6 @@ const SH_WORD_BREAK: &[u8] = b" \t\n;&|()<>";
 const SH_COMMAND_SPECIAL: &[u8] = b";&|()<>$`'\"\\\x00";
 /// The byte before a `#` when that byte was escaped.
 const WORD: u8 = b'A';
-const FAR: usize = usize::MAX;
 
 /// Strip the values from a .env file. Never fails: lines it does not
 /// recognise are removed, and reported as findings.
@@ -587,9 +584,10 @@ enum Close {
 /// closed). Calls must come with increasing `p`: the file is read once.
 struct Sh<'a> {
     data: &'a [u8],
-    /// Read up to here, in the normal state.
-    pos: usize,
-    /// Line starts in (lo, hi] are not normal.
+    /// Read up to here, in the normal state; None once sh reads no further (a
+    /// syntax error, or a construct the reader does not follow).
+    pos: Option<usize>,
+    /// Line starts in (lo, hi] are not normal; `hi` may be `usize::MAX`.
     lo: usize,
     hi: usize,
     /// sh's byte before a continued line.
@@ -603,25 +601,25 @@ struct Sh<'a> {
 
 impl<'a> Sh<'a> {
     fn new(data: &'a [u8], pos: usize) -> Self {
+        let pos = Some(pos);
         Sh { data, pos, lo: 0, hi: 0, cont_end: None, cont_prev: b'\n', escaped: None, open: false }
     }
 
     fn normal(&mut self, p: usize) -> bool {
         let data = self.data;
-        while self.pos < p {
-            let mut i = self.pos;
+        while let Some(mut i) = self.pos.filter(|&pos| pos < p) {
             let line_start = i == 0 || data.get(i - 1) == Some(&b'\n');
             if line_start && Some(i) != self.cont_end {
                 i = sh_quiet_lines(upto(data, p), i);
                 if i >= p {
-                    self.pos = i;
+                    self.pos = Some(i);
                     break;
                 }
             }
             match find_any(data, SH_TOKENS, i) {
                 Some(token) if token < p => self.pos = self.token(token),
                 token => {
-                    self.pos = token.unwrap_or(data.len());
+                    self.pos = Some(token.unwrap_or(data.len()));
                     break;
                 }
             }
@@ -629,20 +627,21 @@ impl<'a> Sh<'a> {
         !(self.lo < p && p <= self.hi)
     }
 
-    /// Mark the line starts up to `close` not normal; return where reading resumes.
-    fn span(&mut self, start: usize, close: Close) -> usize {
+    /// Mark the line starts up to `close` not normal; return where reading
+    /// resumes, if it does.
+    fn span(&mut self, start: usize, close: Close) -> Option<usize> {
         match close {
             Close::At(close) => {
                 (self.lo, self.hi) = (start, close);
-                close + 1
+                Some(close + 1)
             }
             Close::Unclosed => {
                 self.open = true;
-                FAR
+                None
             }
             Close::Unfollowed => {
-                (self.lo, self.hi) = (start, FAR);
-                FAR
+                (self.lo, self.hi) = (start, usize::MAX);
+                None
             }
         }
     }
@@ -659,12 +658,13 @@ impl<'a> Sh<'a> {
         }
     }
 
-    fn token(&mut self, i: usize) -> usize {
+    /// Read the token at `i`: where reading resumes, if it does.
+    fn token(&mut self, i: usize) -> Option<usize> {
         let data = self.data;
         match data[i] {
-            b'\n' => i + 1,
-            b'#' if !SH_WORD_BREAK.contains(&self.byte_before(i)) => i + 1,
-            b'#' => line_end(data, i),
+            b'\n' => Some(i + 1),
+            b'#' if !SH_WORD_BREAK.contains(&self.byte_before(i)) => Some(i + 1),
+            b'#' => Some(line_end(data, i)),
             b'\'' => {
                 let close = find_byte(data, b'\'', i + 1).map_or(Close::Unclosed, Close::At);
                 self.span(i, close)
@@ -677,13 +677,13 @@ impl<'a> Sh<'a> {
             // dash drops a NUL, bash stops at it
             b'`' | 0 => self.span(i, Close::Unfollowed),
             _ => match self.construct(i) {
-                Some(resume) => resume,
+                Some(resume) => Some(resume),
                 None => self.span(i, Close::Unfollowed),
             },
         }
     }
 
-    fn backslash(&mut self, i: usize) -> usize {
+    fn backslash(&mut self, i: usize) -> Option<usize> {
         match self.data.get(i + 1) {
             Some(b'\n') => {
                 self.cont_prev = self.byte_before(i);
@@ -693,7 +693,7 @@ impl<'a> Sh<'a> {
             Some(0) => return self.span(i, Close::Unfollowed),
             _ => self.escaped = Some(i + 2),
         }
-        i + 2
+        Some(i + 2)
     }
 
     /// At a `$`, `<`, `>` or `(`: where reading resumes, or None if the
@@ -763,29 +763,99 @@ struct Context {
     whole_line: bool,
 }
 
+/// The input minus the ranges passed to `cut`, in order.
+struct Output {
+    bytes: Vec<u8>,
+    kept_from: usize,
+}
+
+impl Output {
+    fn cut(&mut self, data: &[u8], start: usize, stop: usize) {
+        if start > self.kept_from {
+            self.bytes.extend_from_slice(slice(data, self.kept_from, start));
+        }
+        self.kept_from = stop;
+    }
+
+    fn finish(mut self, data: &[u8]) -> Vec<u8> {
+        self.bytes.extend_from_slice(slice(data, self.kept_from, data.len()));
+        self.bytes
+    }
+}
+
+/// Line numbers, counted forward from the last position asked about.
+struct Lines {
+    counted: usize,
+    line: usize,
+}
+
+impl Lines {
+    fn at(&mut self, data: &[u8], pos: usize) -> usize {
+        self.line += slice(data, self.counted, pos).iter().filter(|&&c| c == b'\n').count();
+        self.counted = pos;
+        self.line
+    }
+}
+
+/// The latest search for each closing quote, so that searches from inside one
+/// already made are not repeated: the pass stays linear.
+#[derive(Default)]
+struct Closes {
+    /// For `'`, `"` and `` ` ``: (searched from, found at).
+    searches: [Option<(usize, Option<usize>)>; 3],
+}
+
+impl Closes {
+    /// The first `quote` from `start` not after a backslash.
+    fn find(&mut self, data: &[u8], quote: u8, start: usize) -> Option<usize> {
+        let slot = &mut self.searches[match quote {
+            b'\'' => 0,
+            b'"' => 1,
+            _ => 2,
+        }];
+        if let Some((from, found)) = *slot {
+            if from <= start && found.map_or(true, |found| start <= found) {
+                return found;
+            }
+        }
+        let mut close = find_byte(data, quote, start);
+        while let Some(at) = close.filter(|&at| at > 0 && data[at - 1] == b'\\') {
+            close = find_byte(data, quote, at + 1);
+        }
+        *slot = Some((start, close));
+        close
+    }
+}
+
+/// Whether docker and sh read the comments on one physical line as comments.
+#[derive(Default)]
+struct Verdict {
+    /// The line judged.
+    line: Option<usize>,
+    /// Some(false): not comments. None: only if nothing before the comment, up
+    /// to `plain_upto`, lets sh run a command.
+    comments: Option<bool>,
+    plain_upto: usize,
+}
+
 /// One pass over the input, one line segment at a time.
-///
-/// The output is the input minus the ranges passed to `cut`, in order.
 struct Stripper<'a> {
     data: &'a [u8],
     n: usize,
-    out: Vec<u8>,
-    kept_from: usize,
+    out: Output,
+    lines: Lines,
     findings: Vec<Finding>,
     notices: Vec<Notice>,
-    counted: usize,
-    counted_line: usize,
+    /// Where a region that runs to EOF stops: before a final LF, as any value does.
     last: usize,
+    /// The input has a segment break (a lone CR, U+2028 or U+2029).
     segmented: bool,
-    sh: Sh<'a>,
     bom: bool,
+    sh: Sh<'a>,
     /// Where the latest dropped unit ended, and what it was.
     drop_next: Option<(usize, Kind)>,
-    /// quote -> (searched from, found at)
-    closes: HashMap<u8, (usize, Option<usize>)>,
-    verdict_line: Option<usize>,
-    verdict: Option<bool>,
-    plain_upto: usize,
+    closes: Closes,
+    verdict: Verdict,
 }
 
 impl<'a> Stripper<'a> {
@@ -794,38 +864,26 @@ impl<'a> Stripper<'a> {
         Stripper {
             data,
             n,
-            out: Vec::with_capacity(n),
-            kept_from: 0,
+            out: Output { bytes: Vec::with_capacity(n), kept_from: 0 },
+            lines: Lines { counted: 0, line: 1 },
             findings: Vec::new(),
             notices: Vec::new(),
-            counted: 0,
-            counted_line: 1,
-            // A region that runs to EOF stops before a final LF, as any value does.
             last: if data.ends_with(b"\n") { n - 1 } else { n },
             segmented: (0..n).any(|i| lone_break(data, i) > 0),
-            sh: Sh::new(data, 0),
             bom: data.starts_with(BOM),
+            sh: Sh::new(data, 0),
             drop_next: None,
-            closes: HashMap::new(),
-            verdict_line: None,
-            verdict: None,
-            plain_upto: 0,
+            closes: Closes::default(),
+            verdict: Verdict::default(),
         }
     }
 
     fn cut(&mut self, start: usize, stop: usize) {
-        if start > self.kept_from {
-            let kept = slice(self.data, self.kept_from, start);
-            self.out.extend_from_slice(kept);
-        }
-        self.kept_from = stop;
+        self.out.cut(self.data, start, stop);
     }
 
     fn line_at(&mut self, pos: usize) -> usize {
-        let counting = slice(self.data, self.counted, pos);
-        self.counted_line += counting.iter().filter(|&&c| c == b'\n').count();
-        self.counted = pos;
-        self.counted_line
+        self.lines.at(self.data, pos)
     }
 
     fn notice(&mut self, line: usize, code: Code, key: Option<&str>) {
@@ -848,22 +906,6 @@ impl<'a> Stripper<'a> {
         }
     }
 
-    /// The first `quote` from `start` not after a backslash.
-    fn close_quote(&mut self, quote: u8, start: usize) -> Option<usize> {
-        if let Some(&(from, found)) = self.closes.get(&quote) {
-            if from <= start && found.map_or(true, |found| start <= found) {
-                return found;
-            }
-        }
-        let data = self.data;
-        let mut close = find_byte(data, quote, start);
-        while let Some(at) = close.filter(|&at| at > 0 && data[at - 1] == b'\\') {
-            close = find_byte(data, quote, at + 1);
-        }
-        self.closes.insert(quote, (start, close));
-        close
-    }
-
     /// Do docker and sh also read the comment segment at `pos` as a comment?
     fn comment_survives(&mut self, pos: usize, phys: usize, seg_end: usize) -> bool {
         if pos == phys {
@@ -871,29 +913,29 @@ impl<'a> Stripper<'a> {
             return self.sh.normal(phys);
         }
         let data = self.data;
-        if self.verdict_line != Some(phys) {
-            self.verdict_line = Some(phys);
-            self.plain_upto = phys;
+        if self.verdict.line != Some(phys) {
             // docker needs only whitespace before the line's first `#`.
             let docker_from = if self.bom && phys == 0 { 3 } else { phys };
             let docker_first = run_of(data, docker_from, docker_space);
-            self.verdict = if data.get(docker_first) != Some(&b'#') || !self.sh.normal(phys) {
+            let comments = if data.get(docker_first) != Some(&b'#') || !self.sh.normal(phys) {
                 Some(false)
             } else if data.get(skip(data, phys, is_blank)) == Some(&b'#') {
                 Some(true)
             } else {
                 None
             };
+            self.verdict = Verdict { line: Some(phys), comments, plain_upto: phys };
         }
         // None: sh reads it as a comment only if it starts a word, or if the line
         // holds nothing that lets a command assign anything.
-        if self.verdict.is_none() && self.plain_upto < seg_end {
-            if find_any(upto(data, seg_end), SH_COMMAND_SPECIAL, self.plain_upto).is_some() {
-                self.verdict = Some(false);
+        let verdict = &mut self.verdict;
+        if verdict.comments.is_none() && verdict.plain_upto < seg_end {
+            if find_any(upto(data, seg_end), SH_COMMAND_SPECIAL, verdict.plain_upto).is_some() {
+                verdict.comments = Some(false);
             }
-            self.plain_upto = seg_end;
+            verdict.plain_upto = seg_end;
         }
-        self.verdict != Some(false)
+        verdict.comments != Some(false)
     }
 
     /// Where a value or dropped region from `start` ends, and its notice codes.
@@ -923,7 +965,7 @@ impl<'a> Stripper<'a> {
                 let quote = data[opener];
                 // What the npm dotenv, python-dotenv and godotenv regexes find,
                 // and never before sh's closing quote.
-                let close = match self.close_quote(quote, opener + 1) {
+                let close = match self.closes.find(data, quote, opener + 1) {
                     Some(close) => close,
                     None if !soft => {
                         codes.push(Code::UnterminatedQuote);
@@ -1214,9 +1256,11 @@ impl<'a> Stripper<'a> {
         if keep_line > 0 {
             self.notice(keep_line, Code::KeepUnused, None);
         }
-        let rest = slice(data, self.kept_from, n);
-        self.out.extend_from_slice(rest);
-        StripResult { output: self.out, findings: self.findings, notices: self.notices }
+        StripResult {
+            output: self.out.finish(data),
+            findings: self.findings,
+            notices: self.notices,
+        }
     }
 }
 
