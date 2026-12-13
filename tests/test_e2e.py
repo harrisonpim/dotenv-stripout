@@ -68,6 +68,19 @@ def assert_ok(proc: subprocess.CompletedProcess, code: int = 0) -> None:
 # --- install modes -------------------------------------------------------------
 
 
+def test_repository_path_with_line_separator_characters(sandbox: Sandbox) -> None:
+    repo = sandbox.init_repo("sep\x1cdir\x0bx")
+    assert_ok(sandbox.cli("install", "--portable", cwd=repo))
+    assert_ok(sandbox.cli("status", cwd=repo))
+
+
+def test_global_status_survives_an_unusable_tmpdir(sandbox: Sandbox) -> None:
+    env = dict(os.environ, TMPDIR=str(sandbox.root / "missing"))
+    proc = sandbox.cli("status", "--global", env=env)
+    assert_ok(proc, 1)
+    assert b"not installed" in proc.stderr
+
+
 def test_local_install_strips_on_add_and_commit(sandbox: Sandbox) -> None:
     repo = sandbox.init_repo()
     (repo / ".env").write_bytes(DOTENV)

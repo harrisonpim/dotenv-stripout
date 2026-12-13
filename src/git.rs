@@ -174,7 +174,15 @@ pub fn describe_failure<S: AsRef<OsStr>>(args: &[S], output: &Output) -> String 
     format!("{command} failed with exit code {}", exit_code(output))
 }
 
+/// The exit code, or minus the signal that killed it (as Python reports it).
 pub fn exit_code(output: &Output) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = output.status.signal() {
+            return -signal;
+        }
+    }
     output.status.code().unwrap_or(-1)
 }
 
@@ -286,7 +294,25 @@ pub struct Outside {
 
 impl Outside {
     pub fn new() -> Result<Outside, Error> {
-        let tmp = make_temp_dir(&env::temp_dir(), "dotenv-stripout-")?;
+        // Like Python's tempfile, fall back to other places if TMPDIR is unusable.
+        let mut first_error = None;
+        let mut made = None;
+        for dir in temp_candidates() {
+            match make_temp_dir(&dir, "dotenv-stripout-") {
+                Ok(tmp) => {
+                    made = Some(tmp);
+                    break;
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        let tmp = match (made, first_error) {
+            (Some(tmp), _) => tmp,
+            (None, Some(error)) => return Err(error),
+            (None, None) => return Err(Error::env("no temporary directory")),
+        };
         let path = tmp.join("empty");
         fs::create_dir(&path).map_err(|e| os_error("create", &path, &e))?;
         Ok(Outside { tmp, path })
@@ -304,6 +330,27 @@ impl Outside {
 impl Drop for Outside {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.tmp);
+    }
+}
+
+fn temp_candidates() -> Vec<PathBuf> {
+    let mut dirs = vec![env::temp_dir()];
+    if cfg!(windows) {
+        dirs.extend([r"c:\temp", r"c:\tmp", r"\temp", r"\tmp"].map(PathBuf::from));
+    } else {
+        dirs.extend(["/tmp", "/var/tmp", "/usr/tmp"].map(PathBuf::from));
+    }
+    dirs.extend(env::current_dir());
+    dirs.iter().map(|dir| abspath(dir)).collect()
+}
+
+pub fn abspath(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return normpath(path);
+    }
+    match env::current_dir() {
+        Ok(cwd) => normpath(&cwd.join(path)),
+        Err(_) => path.to_path_buf(),
     }
 }
 
@@ -627,7 +674,9 @@ pub fn home_dir() -> Option<PathBuf> {
     }
     #[cfg(not(windows))]
     {
-        env::var_os("HOME").map(PathBuf::from)
+        // HOME, else the password database, as os.path.expanduser does.
+        #[allow(deprecated)]
+        env::home_dir()
     }
 }
 

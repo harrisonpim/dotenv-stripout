@@ -80,6 +80,10 @@ def test_rust_and_python_versions_match() -> None:
         ["--stdin"],
         ["strip", "a", "b"],
         ["status", "--shared"],
+        ["status", "--"],
+        ["install", "--", "--dry-run"],
+        ["check", "--staged=x"],
+        ["strip", "-1."],
     ],
 )
 def test_usage_errors_exit_2(args) -> None:  # type: ignore[no-untyped-def]
@@ -238,6 +242,14 @@ def test_strip_shows_the_path_as_typed(tmp_path: Path) -> None:
     assert proc.stderr.decode().splitlines() == [
         '"a\\tb.env":1: warning: unrecognised line removed'
     ]
+
+
+def test_strip_reads_files_that_look_like_negative_numbers(tmp_path: Path) -> None:
+    # as argparse does: `-1` and `-.5` are arguments, not options
+    for name in ("-1", "-.5", "- spaced"):
+        (tmp_path / name).write_bytes(b"K=v\n")
+        proc = run("strip", name, cwd=tmp_path)
+        assert (proc.returncode, proc.stdout) == (0, b"K=\n"), proc.stderr
 
 
 def test_strip_stdin() -> None:

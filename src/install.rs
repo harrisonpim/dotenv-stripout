@@ -66,13 +66,26 @@ fn is_executable(path: &Path) -> bool {
     };
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && can_execute(path)
     }
     #[cfg(not(unix))]
     {
         meta.is_file()
     }
+}
+
+/// access(2) with X_OK, which (unlike the mode bits) knows who we are.
+#[cfg(unix)]
+fn can_execute(path: &Path) -> bool {
+    use std::os::raw::{c_char, c_int};
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn access(path: *const c_char, mode: c_int) -> c_int;
+    }
+    const X_OK: c_int = 1;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
+    // SAFETY: path is a valid NUL-terminated string that outlives the call.
+    unsafe { access(path.as_ptr(), X_OK) == 0 }
 }
 
 /// Where PATH finds `name`, as shutil.which does.
@@ -100,21 +113,15 @@ pub fn which(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn abspath(path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        return git::normpath(path);
-    }
-    match env::current_dir() {
-        Ok(cwd) => git::normpath(&cwd.join(path)),
-        Err(_) => path.to_path_buf(),
-    }
-}
-
 /// The clean command to record: CMD as given, the bare name, or the absolute
 /// path of the executable on PATH (else this one).
 pub fn choose_command(command: Option<&str>, portable: bool) -> Result<String, Error> {
     if let Some(command) = command {
-        if command.trim().is_empty() {
+        // Python's str.strip also strips the separators \x1c to \x1f.
+        if command
+            .trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
+            .is_empty()
+        {
             return Err(Error::refused("--command must not be empty"));
         }
         return Ok(command.to_string());
@@ -124,7 +131,7 @@ pub fn choose_command(command: Option<&str>, portable: bool) -> Result<String, E
     }
     let path = which(BARE_COMMAND).or_else(|| env::current_exe().ok());
     match path {
-        Some(path) => Ok(quote_if_needed(&git::path_string(&abspath(&path)))),
+        Some(path) => Ok(quote_if_needed(&git::path_string(&git::abspath(&path)))),
         None => Err(Error::env(
             "cannot find the `dotenv-stripout` executable to record as the filter command; pass --command CMD with a command that runs it",
         )),
@@ -247,7 +254,7 @@ fn is_not_a_directory(error: &std::io::Error) -> bool {
 
 /// Resolve symlinks as os.path.realpath does, also for paths that do not exist.
 pub fn realpath(path: &Path) -> PathBuf {
-    realpath_within(&abspath(path), 40)
+    realpath_within(&git::abspath(path), 40)
 }
 
 fn realpath_within(path: &Path, depth: u32) -> PathBuf {
@@ -262,6 +269,8 @@ fn realpath_within(path: &Path, depth: u32) -> PathBuf {
         _ => return path.to_path_buf(),
     };
     if let Ok(target) = fs::read_link(path) {
+        // A relative target is relative to where the link really is.
+        let parent = realpath_within(parent, depth - 1);
         return realpath_within(&git::normpath(&parent.join(target)), depth - 1);
     }
     match path.file_name() {
@@ -290,7 +299,7 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let (temp, mut file) = create_temp(&folder, &name)?;
     let written = (|| {
         file.write_all(data)?;
-        file.sync_all()?;
+        sync(&file)?;
         drop(file);
         if let Some(permissions) = existing {
             fs::set_permissions(&temp, permissions)?;
@@ -306,6 +315,19 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+fn sync(file: &fs::File) -> std::io::Result<()> {
+    match file.sync_all() {
+        // Some network and FUSE filesystems cannot sync; the data is written.
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported || is_unsupported(&e) => Ok(()),
+        result => result,
+    }
+}
+
+fn is_unsupported(error: &std::io::Error) -> bool {
+    // ENOTSUP on macOS, EOPNOTSUPP on Linux, and EINVAL
+    cfg!(unix) && matches!(error.raw_os_error(), Some(45) | Some(95) | Some(22))
 }
 
 fn create_temp(folder: &Path, name: &str) -> std::io::Result<(PathBuf, fs::File)> {

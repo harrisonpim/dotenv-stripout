@@ -249,11 +249,11 @@ def _main(args: list[str]) -> int:
     if options.command == "clean":
         return run_filter()
 
-    _prepare_git_env()
     from . import git
     from .install import Refused
 
     try:
+        _prepare_git_env()
         return _run_command(options)
     except Refused as error:
         _say(sys.stderr, "error: %s" % error)

@@ -271,21 +271,48 @@ fn find_option<'a>(arg: &str, names: &[&'a str]) -> Result<Option<&'a str>, Stri
     }
 }
 
+/// Whether argparse would read `arg` as a positional (or an option's value)
+/// rather than as an option: negative numbers and words with spaces count.
+fn looks_positional(arg: &str, names: &[&str]) -> bool {
+    if !arg.starts_with('-') || arg == "-" {
+        return true;
+    }
+    let word = arg.split_once('=').map_or(arg, |(word, _)| word);
+    if names.contains(&arg) || names.contains(&word) {
+        return false;
+    }
+    if arg.starts_with("--") && names.iter().any(|n| n.starts_with(word)) {
+        return false;
+    }
+    is_negative_number(arg) || arg.contains(' ')
+}
+
+/// argparse's `^-\d+$|^-\d*\.\d+$`.
+fn is_negative_number(arg: &str) -> bool {
+    let Some(number) = arg.strip_prefix('-') else { return false };
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    match number.split_once('.') {
+        None => !number.is_empty() && digits(number),
+        Some((whole, fraction)) => digits(whole) && !fraction.is_empty() && digits(fraction),
+    }
+}
+
 /// Parse the command line; None for no command at all.
 fn parse(args: &[OsString]) -> Result<Option<Parsed>, i32> {
     let top_usage = |message: &str| usage_error(USAGE, "dotenv-stripout", message);
     let mut unrecognized = Vec::new();
     let mut rest = args.iter();
+    let top_names = ["--help", "--version", "-h", "-V", "-v"];
     let command = loop {
         let Some(arg) = rest.next() else { break None };
         let text = arg.to_string_lossy();
         if text == "--" {
             break rest.next();
         }
-        if !text.starts_with('-') || text == "-" {
+        if looks_positional(&text, &top_names) {
             break Some(arg);
         }
-        match find_option(&text, &["--help", "--version", "-h", "-V", "-v"]) {
+        match find_option(&text, &top_names) {
             Ok(Some("--help" | "-h")) => {
                 emit_out(&format!("{USAGE}\n{HELP}"));
                 return Err(0);
@@ -323,13 +350,14 @@ fn parse_subcommand(
 ) -> Result<Parsed, i32> {
     let prog = format!("dotenv-stripout {}", sub.name);
     let fail = |message: &str| usage_error(sub.usage, &prog, message);
-    let names: Vec<&str> = sub.options.iter().map(|s| s.name).collect();
+    let mut names: Vec<&str> = sub.options.iter().map(|s| s.name).collect();
+    names.extend(["--help", "-h"]);
     let mut parsed = Parsed { command: sub.name, options: Vec::new(), positionals: Vec::new() };
     let mut args = args.into_iter();
     let mut only_positionals = false;
     while let Some(arg) = args.next() {
         let text = arg.to_string_lossy().into_owned();
-        if only_positionals || !text.starts_with('-') || text == "-" {
+        if only_positionals || looks_positional(&text, &names) {
             if parsed.positionals.len() < sub.positionals {
                 parsed.positionals.push(arg);
             } else {
@@ -339,6 +367,9 @@ fn parse_subcommand(
         }
         if text == "--" {
             only_positionals = true;
+            if sub.positionals == 0 {
+                unrecognized.push(text); // as argparse reports it
+            }
             continue;
         }
         if text == "-h" || find_option(&text, &["--help"]) == Ok(Some("--help")) {
@@ -352,7 +383,7 @@ fn parse_subcommand(
             }
             _ => (text.clone(), None),
         };
-        let name = match find_option(&word, &names) {
+        let name = match find_option(&word, &names[..sub.options.len()]) {
             Ok(Some(name)) => name,
             Ok(None) => {
                 unrecognized.push(text);
@@ -363,12 +394,12 @@ fn parse_subcommand(
         let spec = sub.options.iter().find(|s| s.name == name).expect("known option");
         let value = match (spec.value, inline) {
             (false, None) => None,
-            (false, Some(_)) => {
-                return Err(fail(&format!("argument {name}: ignored explicit argument")))
+            (false, Some(value)) => {
+                return Err(fail(&format!("argument {name}: ignored explicit argument '{value}'")))
             }
             (true, Some(value)) => Some(value),
             (true, None) => match args.next() {
-                Some(next) if !next.to_string_lossy().starts_with('-') || next == "-" => {
+                Some(next) if looks_positional(&next.to_string_lossy(), &names) => {
                     Some(next.to_string_lossy().into_owned())
                 }
                 _ => return Err(fail(&format!("argument {name}: expected one argument"))),
@@ -451,7 +482,10 @@ fn strip_command(path: Option<&OsString>) -> i32 {
     }
     let result = strip::strip(&data);
     let mut out = io::stdout().lock();
-    let _ = out.write_all(&result.output).and_then(|()| out.flush());
+    if let Err(error) = out.write_all(&result.output).and_then(|()| out.flush()) {
+        say(&format!("error: {}", git::strerror(&error)));
+        return 3;
+    }
     drop(out);
     // Shown as typed, since a backslash is a path character on Windows; only
     // control characters would split the line.
