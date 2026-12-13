@@ -1,0 +1,20 @@
+[package]
+name = "dotenv-stripout"
+version = "0.9.0"
+edition = "2021"
+rust-version = "1.75"
+description = "A git filter that strips the values from committed .env files"
+license = "MIT"
+repository = "https://github.com/harrisonpim/dotenv-stripout"
+readme = "README.md"
+keywords = ["dotenv", "env", "git", "filter", "secrets"]
+categories = ["command-line-utilities", "development-tools"]
+include = ["/src", "/README.md", "/LICENSE.md"]
+
+[dependencies]
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

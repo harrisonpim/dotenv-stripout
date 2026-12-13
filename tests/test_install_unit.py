@@ -13,13 +13,14 @@ from pathlib import Path
 from typing import Optional
 
 import pytest
-from helpers_git import Sandbox, make_sandbox
+from helpers_git import BIN, Sandbox, make_sandbox
 
 from dotenv_stripout import check, git
 from dotenv_stripout import install as inst
 
 BLOCK = ("\n".join(git.block_lines()) + "\n").encode()
 posix_only = pytest.mark.skipif(os.name == "nt", reason="POSIX paths and modes")
+pytestmark = pytest.mark.skipif(bool(BIN), reason="unit tests of the Python code")
 
 
 @pytest.fixture(autouse=True)

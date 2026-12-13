@@ -90,9 +90,64 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  wheels:
+    # Platform wheels carry the Rust binary; pip prefers them to the pure wheel.
+    name: wheel (${{ matrix.target }})
+    needs: [check-version, test]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-latest, target: x86_64-unknown-linux-gnu, manylinux: "2_17", smoke: true }
+          - { runner: ubuntu-latest, target: aarch64-unknown-linux-gnu, manylinux: "2_17" }
+          - { runner: ubuntu-latest, target: x86_64-unknown-linux-musl, manylinux: musllinux_1_2 }
+          - { runner: ubuntu-latest, target: aarch64-unknown-linux-musl, manylinux: musllinux_1_2 }
+          - { runner: macos-latest, target: x86_64-apple-darwin }
+          - { runner: macos-latest, target: aarch64-apple-darwin, smoke: true }
+          - { runner: windows-latest, target: x86_64-pc-windows-msvc, smoke: true }
+          - { runner: windows-latest, target: aarch64-pc-windows-msvc }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Drop [project.scripts]
+        # maturin refuses scripts beside a binary (see pyproject.toml).
+        run: sed -i.orig '/^\[project.scripts\]/,/^$/d' pyproject.toml && rm pyproject.toml.orig
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux || 'auto' }}
+          args: --locked --release --out dist
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: matrix.smoke
+        with:
+          enable-cache: false
+      - name: Smoke-test the wheel
+        if: matrix.smoke
+        env:
+          VERSION: ${{ needs.check-version.outputs.version }}
+        run: |
+          ls -l dist
+          venv="$RUNNER_TEMP/smoke"
+          uv venv --python 3.12 "$venv"
+          uv pip install --python "$venv" dist/*.whl
+          bin="$venv/bin/dotenv-stripout"
+          [ -f "$bin" ] || bin="$venv/Scripts/dotenv-stripout.exe"
+          "$bin" --version | grep -F "$VERSION"
+          out=$(printf 'K=v\n' | "$bin")
+          test "$out" = "K="
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
   publish:
     name: publish to PyPI
-    needs: [check-version, build]
+    needs: [check-version, build, wheels]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
@@ -103,8 +158,13 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dist
+          merge-multiple: true # every artifact: dist and wheel-*
           path: dist/
+      - name: List the files to publish
+        run: |
+          ls -l dist
+          # sdist, pure wheel, and one wheel per platform target
+          test "$(ls dist | wc -l)" -eq 10
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           attestations: true

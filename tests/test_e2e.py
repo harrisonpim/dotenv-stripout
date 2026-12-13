@@ -15,7 +15,14 @@ import sys
 from pathlib import Path
 
 import pytest
-from helpers_git import Sandbox, make_sandbox, run_in_process, write_launcher
+from helpers_git import (
+    BIN,
+    Sandbox,
+    make_sandbox,
+    python_only,
+    run_in_process,
+    write_launcher,
+)
 
 from dotenv_stripout import git as gitmod
 from dotenv_stripout import install as installmod
@@ -59,6 +66,19 @@ def assert_ok(proc: subprocess.CompletedProcess, code: int = 0) -> None:
 
 
 # --- install modes -------------------------------------------------------------
+
+
+def test_repository_path_with_line_separator_characters(sandbox: Sandbox) -> None:
+    repo = sandbox.init_repo("sep\x1cdir\x0bx")
+    assert_ok(sandbox.cli("install", "--portable", cwd=repo))
+    assert_ok(sandbox.cli("status", cwd=repo))
+
+
+def test_global_status_survives_an_unusable_tmpdir(sandbox: Sandbox) -> None:
+    env = dict(os.environ, TMPDIR=str(sandbox.root / "missing"))
+    proc = sandbox.cli("status", "--global", env=env)
+    assert_ok(proc, 1)
+    assert b"not installed" in proc.stderr
 
 
 def test_local_install_strips_on_add_and_commit(sandbox: Sandbox) -> None:
@@ -368,7 +388,7 @@ def test_default_install_records_the_path_found_on_path(sandbox: Sandbox) -> Non
     assert recorded == str(link_dir / "dotenv-stripout")  # the symlink, not its target
 
 
-def test_default_install_without_an_executable_exits_3(sandbox: Sandbox) -> None:
+def test_default_install_without_an_executable_on_path(sandbox: Sandbox) -> None:
     only_git = sandbox.root / "only-git"
     only_git.mkdir()
     git_path = (
@@ -380,6 +400,12 @@ def test_default_install_without_an_executable_exits_3(sandbox: Sandbox) -> None
     repo = sandbox.init_repo()
     config = (repo / ".git" / "config").read_bytes()
     proc = sandbox.cli("install", cwd=repo, env=dict(os.environ, PATH=str(only_git)))
+    if BIN:
+        # The binary knows where it is, and records that.
+        assert_ok(proc)
+        assert sandbox.out("config", "filter.dotenvstripout.clean", cwd=repo) == BIN
+        return
+    # Python run as `python -c` has no executable of its own to record.
     assert_ok(proc, 3)
     assert b"cannot find the `dotenv-stripout` executable" in proc.stderr
     assert b"--command CMD" in proc.stderr
@@ -681,8 +707,9 @@ def test_template_variants_keep_their_values(sandbox: Sandbox) -> None:
     # nothing installed: check (the teammates' hook) passes
     assert_ok(sandbox.cli("check", cwd=repo))
     sandbox.git("commit", "-q", "--no-verify", "-m", "templates", cwd=repo)
-    result, _, err = run_in_process(installmod.install, cwd=repo, portable=True)
-    assert result == 0, err
+    proc = sandbox.cli("install", "--portable", cwd=repo)
+    err = proc.stderr.decode()
+    assert proc.returncode == 0, err
     assert "renormalize" not in err and "HEAD already contains values" not in err
     for name in TEMPLATES:
         assert sandbox.out("check-attr", "filter", name, cwd=repo).endswith("unset")
@@ -749,6 +776,7 @@ def test_install_advises_restaging_values_in_the_index(sandbox: Sandbox) -> None
     assert (repo / ".env").read_bytes() == DOTENV
 
 
+@python_only
 def test_install_does_not_advise_restaging_what_the_filter_refuses(
     sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:

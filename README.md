@@ -24,11 +24,13 @@ DEPLOY_KEY=
 
 ## Install
 
-You need Python 3.8+ and git 2.34+. Install it as a tool, so that it has a permanent path:
+You need git 2.34+. Install it as a tool, so that it has a permanent path:
 
 ```sh
 uv tool install dotenv-stripout   # or: pipx install dotenv-stripout
 ```
+
+On Linux, macOS and Windows this installs a small native binary. On other platforms, pip installs the pure-Python version (Python 3.8+), which behaves the same.
 
 Then, in a repo:
 
@@ -51,7 +53,7 @@ A filter only runs on machines where it is installed. For a team:
    # .pre-commit-config.yaml
    repos:
      - repo: https://github.com/harrisonpim/dotenv-stripout
-       rev: 0.2.0
+       rev: 0.9.0
        hooks:
          - id: dotenv-stripout
    ```

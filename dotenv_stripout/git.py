@@ -180,7 +180,8 @@ def find_repo(cwd: str | None = None) -> Repo | None:
         check=False,
     )
     if proc.returncode == 0:
-        lines = os.fsdecode(proc.stdout).splitlines()
+        # Split at LF only: a path may hold other line separators.
+        lines = os.fsdecode(proc.stdout).split("\n")
         if len(lines) < 3:
             return None
         return Repo(*(os.path.normpath(line) for line in lines[:3]))

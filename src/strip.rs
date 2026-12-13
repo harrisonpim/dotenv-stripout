@@ -1,0 +1,1386 @@
+//! Remove the values from a .env file, in one linear pass that only deletes bytes.
+
+use std::collections::HashMap;
+
+/// kind: "value", "commented_value", "dropped_line", "private_key_block" or "whitespace"
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    pub line: usize,
+    pub kind: &'static str,
+    pub key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub line: usize,
+    pub code: &'static str,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StripResult {
+    pub output: Vec<u8>,
+    pub findings: Vec<Finding>,
+    pub notices: Vec<Notice>,
+}
+
+const MESSAGES: [(&str, &str); 9] = [
+    ("utf16", "file looks like UTF-16; save it as UTF-8"),
+    ("dropped_line", "unrecognised line removed"),
+    (
+        "not_a_comment",
+        "comment removed: sh or docker may read it as part of a value or command \
+         (an open quote, or shell syntax earlier in the file)",
+    ),
+    ("private_key_block", "private key block removed"),
+    ("unterminated_quote", "quote is never closed; removed everything to the end of the file"),
+    (
+        "pem_unterminated",
+        "private key block has no -----END line; removed everything to the end of the file",
+    ),
+    (
+        "continuation",
+        "value continues onto the next line (trailing backslash); removed those lines too",
+    ),
+    (
+        "keep_multiline",
+        "keep directive ignored: the value spans several lines, or sh would not \
+         read the line on its own (an unclosed quote, or shell syntax such as \
+         ${VAR:-x})",
+    ),
+    ("keep_unused", "keep directive is not followed by an assignment; ignored"),
+];
+
+const BOM: &[u8] = b"\xef\xbb\xbf";
+const BEGIN: &[u8] = b"-----BEGIN ";
+const END: &[u8] = b"-----END ";
+
+const SH_TOKENS: &[u8] = b"'\"`\\$#<>(\x00\n";
+const SH_IN_DQUOTE: &[u8] = b"\"`\\$\x00";
+const SH_WORD_BREAK: &[u8] = b" \t\n;&|()<>";
+const SH_COMMAND_SPECIAL: &[u8] = b";&|()<>$`'\"\\\x00";
+/// The byte before a `#` when that byte was escaped.
+const WORD: u8 = b'A';
+const FAR: usize = usize::MAX;
+
+pub fn strip(data: &[u8]) -> StripResult {
+    Stripper::new(data).run()
+}
+
+// --- byte searches, with Python's clamped bounds ---------------------------------
+
+/// `data[..end]`, clamped as a Python slice is.
+fn upto(data: &[u8], end: usize) -> &[u8] {
+    &data[..end.min(data.len())]
+}
+
+/// `data[start:end]`, clamped as a Python slice is.
+fn slice(data: &[u8], start: usize, end: usize) -> &[u8] {
+    upto(data, end).get(start..).unwrap_or(&[])
+}
+
+fn find_byte(data: &[u8], byte: u8, start: usize) -> Option<usize> {
+    let found = data.get(start..)?.iter().position(|&c| c == byte);
+    found.map(|i| start + i)
+}
+
+fn find_any(data: &[u8], set: &[u8], start: usize) -> Option<usize> {
+    let found = data.get(start..)?.iter().position(|c| set.contains(c));
+    found.map(|i| start + i)
+}
+
+/// `data.find(needle, start, end)`.
+fn find(data: &[u8], needle: &[u8], start: usize, end: usize) -> Option<usize> {
+    let hay = upto(data, end);
+    let first = *needle.first()?;
+    let mut from = start;
+    while let Some(at) = find_byte(hay, first, from) {
+        if hay[at..].starts_with(needle) {
+            return Some(at);
+        }
+        from = at + 1;
+    }
+    None
+}
+
+fn line_end(data: &[u8], i: usize) -> usize {
+    find_byte(data, b'\n', i).unwrap_or(data.len())
+}
+
+fn starts(s: &[u8], i: usize, prefix: &[u8]) -> bool {
+    s.get(i..).is_some_and(|rest| rest.starts_with(prefix))
+}
+
+fn byte_is(s: &[u8], i: usize, class: fn(u8) -> bool) -> bool {
+    s.get(i).is_some_and(|&c| class(c))
+}
+
+fn skip(s: &[u8], mut i: usize, class: fn(u8) -> bool) -> usize {
+    while byte_is(s, i, class) {
+        i += 1;
+    }
+    i
+}
+
+/// Repeats a pattern that matches `unit(s, i)` bytes at `i` (0: no match).
+fn run_of(s: &[u8], mut i: usize, unit: fn(&[u8], usize) -> usize) -> usize {
+    loop {
+        match unit(s, i) {
+            0 => return i,
+            len => i += len,
+        }
+    }
+}
+
+fn is_blank(c: u8) -> bool {
+    c == b' ' || c == b'\t'
+}
+
+fn is_key_start(c: u8) -> bool {
+    c.is_ascii_alphabetic() || c == b'_'
+}
+
+fn is_key_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || b"_.-".contains(&c)
+}
+
+fn is_blank_only(s: &[u8]) -> bool {
+    s.iter().all(|&c| is_blank(c))
+}
+
+fn is_quote(s: &[u8], i: usize) -> bool {
+    matches!(s.get(i), Some(b'\'' | b'"' | b'`'))
+}
+
+// --- the Python regexes, one function each ----------------------------------------
+//
+// Each takes the input already cut at the regex's `endpos`, so lookaheads and
+// `\Z` see that as the end, as Python's do.
+
+/// `_ONE_SPACE`: whitespace some parser skips before an opening quote: Python's
+/// str whitespace and JavaScript's `\s` (BOM included), as UTF-8 and as latin-1.
+fn one_space(s: &[u8], i: usize) -> usize {
+    match s.get(i..).unwrap_or(&[]) {
+        [b' ' | b'\t' | 0x0b | 0x0c | 0x1c..=0x1f | 0x85 | 0xa0, ..] => 1,
+        [0xc2, 0x85 | 0xa0, ..] => 2,
+        [0xe1, 0x9a, 0x80, ..] => 3,
+        [0xe2, 0x80, 0x80..=0x8a | 0xaf, ..] => 3,
+        [0xe2, 0x81, 0x9f, ..] | [0xe3, 0x80, 0x80, ..] | [0xef, 0xbb, 0xbf, ..] => 3,
+        _ => 0,
+    }
+}
+
+/// `_SEGMENT_BREAK`: `\r|\xe2\x80[\xa8\xa9]`.
+fn segment_break(s: &[u8], i: usize) -> usize {
+    match s.get(i..).unwrap_or(&[]) {
+        [b'\r', ..] => 1,
+        [0xe2, 0x80, 0xa8 | 0xa9, ..] => 3,
+        _ => 0,
+    }
+}
+
+/// `_ANY_SEGMENT_BREAK`: `\r(?!\n)|\xe2\x80[\xa8\xa9]`.
+fn lone_break(s: &[u8], i: usize) -> usize {
+    match s.get(i..).unwrap_or(&[]) {
+        [b'\r', b'\n', ..] => 0,
+        _ => segment_break(s, i),
+    }
+}
+
+/// The unit of `_SPACE_RUN`: after a separator npm dotenv's `\s` also crosses a
+/// lone CR, U+2028 and U+2029.
+fn run_space(s: &[u8], i: usize) -> usize {
+    match one_space(s, i) {
+        0 => segment_break(s, i),
+        len => len,
+    }
+}
+
+/// The unit of `_DOCKER_SPACE`: Go's unicode.IsSpace, as UTF-8.
+fn docker_space(s: &[u8], i: usize) -> usize {
+    match s.get(i..).unwrap_or(&[]) {
+        [b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | b' ', ..] => 1,
+        [0xc2, 0x85 | 0xa0, ..] => 2,
+        [0xe1, 0x9a, 0x80, ..] => 3,
+        [0xe2, 0x80, 0x80..=0x8a | 0xa8 | 0xa9 | 0xaf, ..] => 3,
+        [0xe2, 0x81, 0x9f, ..] | [0xe3, 0x80, 0x80, ..] => 3,
+        _ => 0,
+    }
+}
+
+/// A `[ \t]` or a no-break space (`\xc2\xa0`), or a `#`: the doubled comment
+/// markers of `_COMMENT`.
+fn comment_marker(s: &[u8], i: usize) -> usize {
+    match s.get(i..).unwrap_or(&[]) {
+        [b' ' | b'\t' | b'#', ..] => 1,
+        [0xc2, 0xa0, ..] => 2,
+        _ => 0,
+    }
+}
+
+/// The end of a `_KEY` (`[A-Za-z_][A-Za-z0-9_.-]*`) at `i`.
+fn key_end(s: &[u8], i: usize) -> Option<usize> {
+    byte_is(s, i, is_key_start).then(|| skip(s, i + 1, is_key_byte))
+}
+
+/// `[ \t]*` then `sep`: the end of the separator.
+fn separator_after(s: &[u8], i: usize, sep: u8) -> Option<usize> {
+    let at = skip(s, i, is_blank);
+    (s.get(at) == Some(&sep)).then_some(at + 1)
+}
+
+/// `export[ \t]+`: where the key starts.
+fn export_blanks(s: &[u8], i: usize) -> Option<usize> {
+    let blank = starts(s, i, b"export") && byte_is(s, i + 6, is_blank);
+    blank.then(|| skip(s, i + 6, is_blank))
+}
+
+/// `_EXPORT` when it is not empty: `export(?:_ONE_SPACE)+`.
+fn export_spaces(s: &[u8], i: usize) -> Option<usize> {
+    let spaced = starts(s, i, b"export") && one_space(s, i + 6) > 0;
+    spaced.then(|| run_of(s, i + 6, one_space))
+}
+
+/// `_ASSIGNMENT` at `pos`: where the separator ends, the key, and whether the
+/// key was quoted.
+fn assignment_match(s: &[u8], pos: usize) -> Option<(usize, &[u8], bool)> {
+    let indent = skip(s, pos, is_blank);
+    let exported = export_blanks(s, indent).and_then(|key| key_and_separator(s, key));
+    exported.or_else(|| key_and_separator(s, indent))
+}
+
+/// `(?:(KEY)|'(KEY)'|"(KEY)")[ \t]*[=:]` at `i`.
+fn key_and_separator(s: &[u8], i: usize) -> Option<(usize, &[u8], bool)> {
+    let (key, after, quoted) = match s.get(i) {
+        Some(&quote @ (b'\'' | b'"')) => {
+            let end = key_end(s, i + 1).filter(|&end| s.get(end) == Some(&quote))?;
+            (&s[i + 1..end], end + 1, true)
+        }
+        _ => {
+            let end = key_end(s, i)?;
+            (&s[i..end], end, false)
+        }
+    };
+    let at = skip(s, after, is_blank);
+    matches!(s.get(at), Some(b'=' | b':')).then_some((at + 1, key, quoted))
+}
+
+#[derive(Debug, PartialEq)]
+enum Comment<'a> {
+    /// The keep directive.
+    Keep,
+    /// A commented-out assignment: where its separator ends, and its key.
+    Assignment(usize, &'a [u8]),
+    /// Anything else, matched by `_COMMENT` or not.
+    Other,
+}
+
+/// `_COMMENT` at `pos`, with `_snake_case` applied to a `# UPPER_KEY:` key.
+///
+/// The keep directive, or a commented-out `# KEY=` or `# UPPER_KEY:`. Editors
+/// toggling comments produce `# # KEY=`; macOS types a no-break space on Option+Space.
+fn comment_match(s: &[u8], pos: usize) -> Comment<'_> {
+    let hash = skip(s, pos, is_blank);
+    if s.get(hash) != Some(&b'#') {
+        return Comment::Other;
+    }
+    if keep_directive(s, hash) {
+        return Comment::Keep;
+    }
+    // `#(?:(?:[ \t]|\xc2\xa0)*#)*(?:[ \t]|\xc2\xa0)*` takes the whole run: no
+    // key starts with a space or a `#`.
+    let i = run_of(s, hash + 1, comment_marker);
+    let exported = export_blanks(s, i).and_then(|key| commented_key(s, key, b'='));
+    if let Some((key, end)) = exported.or_else(|| commented_key(s, i, b'=')) {
+        return Comment::Assignment(end, key);
+    }
+    match commented_key(s, i, b':') {
+        Some((key, end)) if snake_case(key) => Comment::Assignment(end, key),
+        _ => Comment::Other,
+    }
+}
+
+/// `#+[ \t]*dotenv-stripout:[ \t]*keep[ \t]*\Z` at `i`.
+fn keep_directive(s: &[u8], i: usize) -> bool {
+    let i = skip(s, skip(s, i, |c| c == b'#'), is_blank);
+    if !starts(s, i, b"dotenv-stripout:") {
+        return false;
+    }
+    let i = skip(s, i + 16, is_blank);
+    starts(s, i, b"keep") && skip(s, i + 4, is_blank) == s.len()
+}
+
+/// `(KEY)[ \t]*=` or, for `:`, `([A-Z][A-Z0-9_]*)[ \t]*:` at `i`: the key and
+/// the separator's end.
+fn commented_key(s: &[u8], i: usize, sep: u8) -> Option<(&[u8], usize)> {
+    let key = if sep == b'=' {
+        key_end(s, i)?
+    } else {
+        if !byte_is(s, i, |c| c.is_ascii_uppercase()) {
+            return None;
+        }
+        skip(s, i + 1, |c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+    };
+    let end = separator_after(s, key, sep)?;
+    Some((&s[i..key], end))
+}
+
+/// `_BLANK_OR_COMMENT` (`[ \t]*(?:#[^\r\n]*)?`) at `i`: its end.
+fn blank_or_comment_end(data: &[u8], i: usize) -> usize {
+    let i = skip(data, i, is_blank);
+    if data.get(i) == Some(&b'#') {
+        return skip(data, i, |c| c != b'\r' && c != b'\n');
+    }
+    i
+}
+
+/// `_PYTHON_DOTENV_EQUALS` at `i`: the end of the `=`.
+///
+/// `(?=([^=#\s]*))\1` takes the longest key, atomically; bytes patterns' `\s`
+/// is `[ \t\n\r\f\v]`.
+fn python_dotenv_equals(s: &[u8], i: usize) -> Option<usize> {
+    let key = skip(s, i, |c| !b"=# \t\n\r\x0b\x0c".contains(&c));
+    let at = run_of(s, key, one_space);
+    (s.get(at) == Some(&b'=')).then_some(at + 1)
+}
+
+/// `_QUOTE_AFTER_SPACE` at `i`: the quote.
+fn quote_after_space(s: &[u8], i: usize) -> Option<usize> {
+    let at = run_of(s, i, run_space);
+    is_quote(s, at).then_some(at)
+}
+
+/// `_LINE_START_QUOTE` at `pos`: the quote.
+fn line_start_quote_match(s: &[u8], pos: usize) -> Option<usize> {
+    let at = run_of(s, pos, run_space);
+    if is_quote(s, at) {
+        return Some(at);
+    }
+    export_spaces(s, at).filter(|&quote| is_quote(s, quote))
+}
+
+/// `_QUOTE_AFTER_SEPARATOR`, searched from `start`.
+fn quote_after_separator(s: &[u8], start: usize) -> bool {
+    (start..s.len()).any(|i| b"=:".contains(&s[i]) && quote_after_space(s, i + 1).is_some())
+}
+
+/// `_DROP_TRIGGER`, searched from `start`.
+fn drop_trigger(s: &[u8], start: usize) -> Option<usize> {
+    (start..s.len()).find(|&i| b"=:'\"`".contains(&s[i]) || starts(s, i, BEGIN))
+}
+
+/// The groups of `_WALK_SCAN` (`_WALK_SKIP` has only the first).
+#[derive(Debug, PartialEq)]
+enum Walked {
+    Plain,
+    LineStartQuote,
+    SeparatorQuote,
+}
+
+/// `_WALK_SKIP`, or `_WALK_SCAN` when `scanning`, searched from `start`: the
+/// match's end and the group that matched.
+fn walk_match(s: &[u8], start: usize, scanning: bool) -> Option<(usize, Walked)> {
+    for i in start..s.len() {
+        let line_break = if s[i] == b'\n' { 1 } else { lone_break(s, i) };
+        if line_break > 0 {
+            return Some(line_start(s, i + line_break));
+        }
+        if scanning && b"=:".contains(&s[i]) {
+            if let Some(quote) = quote_after_space(s, i + 1) {
+                return Some((quote + 1, Walked::SeparatorQuote));
+            }
+        }
+    }
+    None
+}
+
+/// The rest of `_LINE_START` after its line break: `_INLINE_SPACE _EXPORT (['"`])?`.
+fn line_start(s: &[u8], i: usize) -> (usize, Walked) {
+    let i = run_of(s, i, one_space);
+    let i = export_spaces(s, i).unwrap_or(i);
+    if is_quote(s, i) {
+        (i + 1, Walked::LineStartQuote)
+    } else {
+        (i, Walked::Plain)
+    }
+}
+
+/// `_SH_QUIET_LINES` at `i`: lines with nothing that can open a quote, continue
+/// or start a construct in sh, and comment lines, are skipped in bulk.
+fn sh_quiet_lines(s: &[u8], mut i: usize) -> usize {
+    while let Some(lf) = find_byte(s, b'\n', i) {
+        let line = &s[i..lf];
+        let comment = line.get(skip(line, 0, is_blank)) == Some(&b'#');
+        if !comment && line.iter().any(|c| b"'\"`\\$<>(\x00".contains(c)) {
+            break;
+        }
+        i = lf + 1;
+    }
+    i
+}
+
+/// `_SH_PLAIN_BRACE` (`\$\{[A-Za-z_][A-Za-z0-9_]*\}`) at `i`: its end.
+fn sh_plain_brace(data: &[u8], i: usize) -> Option<usize> {
+    if !starts(data, i, b"${") || !byte_is(data, i + 2, is_key_start) {
+        return None;
+    }
+    let end = skip(data, i + 3, |c| c.is_ascii_alphanumeric() || c == b'_');
+    (data.get(end) == Some(&b'}')).then_some(end + 1)
+}
+
+/// What after `$`, `<`, `>` or `(` starts a construct the sh reader does not
+/// follow; a backslash could join such a pair across a backslash-newline.
+fn sh_give_up_after(c: u8) -> &'static [u8] {
+    match c {
+        b'$' => b"({'\"`\\",
+        b'<' => b"<(\\",
+        _ => b"(\\", // `>` and `(`
+    }
+}
+
+// --- helpers on the whole input -----------------------------------------------------
+
+/// Can a quote at the start of a line open a value?
+///
+/// npm dotenv reads it as the value of an empty `KEY=` above it, and
+/// python-dotenv reads a `'` there as a quoted key. Bytes >= 0x80 stand in for
+/// Unicode whitespace.
+fn quote_can_open(data: &[u8], mut i: usize) -> bool {
+    if data.get(i) == Some(&b'\'') {
+        return true;
+    }
+    while i > 0 && (b" \t\n\r\x0b\x0c".contains(&data[i - 1]) || data[i - 1] >= 0x80) {
+        i -= 1;
+    }
+    i > 0 && b"=:".contains(&data[i - 1])
+}
+
+/// The quote that opens a segment no rule recognised.
+fn line_start_quote(data: &[u8], pos: usize, first: usize, seg_end: usize) -> Option<usize> {
+    let quote = match data[first] {
+        b'\'' | b'"' | b'`' => first,
+        b'e' | 0x80..=0xff | 0x0b | 0x0c | 0x1c..=0x1f => {
+            line_start_quote_match(upto(data, seg_end), pos)?
+        }
+        _ => return None,
+    };
+    quote_can_open(data, quote).then_some(quote)
+}
+
+/// Is the rest of the line after a closing quote blank or a comment?
+///
+/// If not, npm dotenv reads an unquoted one-line value instead.
+fn clean_close(data: &[u8], i: usize) -> bool {
+    let rest = blank_or_comment_end(data, i);
+    data.get(rest).map_or(true, |&c| c == b'\r' || c == b'\n')
+}
+
+/// Does the line before `pos` end in `:`? npm dotenv reads this line as its value.
+fn after_empty_colon(data: &[u8], pos: usize) -> bool {
+    match upto(data, pos).strip_suffix(b"\n") {
+        Some(line) => line.strip_suffix(b"\r").unwrap_or(line).ends_with(b":"),
+        None => false,
+    }
+}
+
+/// `key` holds a `_` or a digit, so that `# NOTE: x` stays prose.
+fn snake_case(key: &[u8]) -> bool {
+    key.iter().any(|&c| c == b'_' || c.is_ascii_digit())
+}
+
+fn odd_backslashes_before(data: &[u8], i: usize) -> bool {
+    let run = upto(data, i).iter().rev().take_while(|&&c| c == b'\\').count();
+    run % 2 == 1
+}
+
+/// Read from `start` in sh's normal state, is sh back in it at the next line?
+fn sh_reads_line_alone(data: &[u8], start: usize, lf: usize) -> bool {
+    let mut sh = Sh::new(data, start);
+    sh.normal(lf + 1) && !sh.open
+}
+
+// --- the sh reader ------------------------------------------------------------------
+
+/// Where a quote sh opened closes.
+enum Close {
+    At(usize),
+    /// A syntax error at EOF: sh runs nothing after it.
+    Unclosed,
+    /// Inside a construct the reader does not follow.
+    Unfollowed,
+}
+
+/// Follows POSIX sh (`set -a; . ./.env`) far enough to tell where comments are.
+///
+/// `normal(p)` says whether a `#` at line start `p` begins a comment. After a
+/// construct the reader does not follow, no later line start is normal (fail
+/// closed). Calls must come with increasing `p`: the file is read once.
+struct Sh<'a> {
+    data: &'a [u8],
+    /// Read up to here, in the normal state.
+    pos: usize,
+    /// Line starts in (lo, hi] are not normal.
+    lo: usize,
+    hi: usize,
+    /// sh's byte before a continued line.
+    cont_end: Option<usize>,
+    cont_prev: u8,
+    /// Just after the latest byte escaped by a backslash.
+    escaped: Option<usize>,
+    /// A quote was never closed.
+    open: bool,
+}
+
+impl<'a> Sh<'a> {
+    fn new(data: &'a [u8], pos: usize) -> Self {
+        Sh { data, pos, lo: 0, hi: 0, cont_end: None, cont_prev: b'\n', escaped: None, open: false }
+    }
+
+    fn normal(&mut self, p: usize) -> bool {
+        let data = self.data;
+        while self.pos < p {
+            let mut i = self.pos;
+            let line_start = i == 0 || data.get(i - 1) == Some(&b'\n');
+            if line_start && Some(i) != self.cont_end {
+                i = sh_quiet_lines(upto(data, p), i);
+                if i >= p {
+                    self.pos = i;
+                    break;
+                }
+            }
+            match find_any(data, SH_TOKENS, i) {
+                Some(token) if token < p => self.pos = self.token(token),
+                token => {
+                    self.pos = token.unwrap_or(data.len());
+                    break;
+                }
+            }
+        }
+        !(self.lo < p && p <= self.hi)
+    }
+
+    /// Mark the line starts up to `close` not normal; return where reading resumes.
+    fn span(&mut self, start: usize, close: Close) -> usize {
+        match close {
+            Close::At(close) => {
+                (self.lo, self.hi) = (start, close);
+                close + 1
+            }
+            Close::Unclosed => {
+                self.open = true;
+                FAR
+            }
+            Close::Unfollowed => {
+                (self.lo, self.hi) = (start, FAR);
+                FAR
+            }
+        }
+    }
+
+    fn byte_before(&self, i: usize) -> u8 {
+        if Some(i) == self.cont_end {
+            self.cont_prev
+        } else if Some(i) == self.escaped {
+            WORD
+        } else if i == 0 {
+            b'\n'
+        } else {
+            self.data[i - 1]
+        }
+    }
+
+    fn token(&mut self, i: usize) -> usize {
+        let data = self.data;
+        match data[i] {
+            b'\n' => i + 1,
+            b'#' if !SH_WORD_BREAK.contains(&self.byte_before(i)) => i + 1,
+            b'#' => line_end(data, i),
+            b'\'' => {
+                let close = find_byte(data, b'\'', i + 1).map_or(Close::Unclosed, Close::At);
+                self.span(i, close)
+            }
+            b'"' => {
+                let close = self.dquote(i + 1);
+                self.span(i, close)
+            }
+            b'\\' => self.backslash(i),
+            // dash drops a NUL, bash stops at it
+            b'`' | 0 => self.span(i, Close::Unfollowed),
+            _ => match self.construct(i) {
+                Some(resume) => resume,
+                None => self.span(i, Close::Unfollowed),
+            },
+        }
+    }
+
+    fn backslash(&mut self, i: usize) -> usize {
+        match self.data.get(i + 1) {
+            Some(b'\n') => {
+                self.cont_prev = self.byte_before(i);
+                self.cont_end = Some(i + 2);
+                (self.lo, self.hi) = (i, i + 2);
+            }
+            Some(0) => return self.span(i, Close::Unfollowed),
+            _ => self.escaped = Some(i + 2),
+        }
+        i + 2
+    }
+
+    /// At a `$`, `<`, `>` or `(`: where reading resumes, or None if the
+    /// construct is not followed.
+    fn construct(&self, i: usize) -> Option<usize> {
+        let data = self.data;
+        let following = match data.get(i + 1) {
+            Some(&c) if sh_give_up_after(data[i]).contains(&c) => c,
+            _ => return Some(i + 1),
+        };
+        if following == b'{' {
+            return sh_plain_brace(data, i);
+        }
+        None
+    }
+
+    /// The double quote that closes one opened before `j`.
+    fn dquote(&self, mut j: usize) -> Close {
+        let data = self.data;
+        loop {
+            let Some(k) = find_any(data, SH_IN_DQUOTE, j) else {
+                return Close::Unclosed;
+            };
+            match data[k] {
+                b'"' => return Close::At(k),
+                b'\\' if data.get(k + 1) == Some(&0) => return Close::Unfollowed,
+                b'\\' => j = k + 2,
+                // `$"` and `$'` are a literal `$` inside double quotes
+                b'$' if matches!(data.get(k + 1), Some(b'"' | b'\'')) => j = k + 1,
+                b'$' => match self.construct(k) {
+                    Some(resume) => j = resume,
+                    None => return Close::Unfollowed,
+                },
+                _ => return Close::Unfollowed,
+            }
+        }
+    }
+}
+
+// --- the stripper -------------------------------------------------------------------
+
+/// A line segment `pos..end`, and where the next one starts. `lf` ends the
+/// physical line.
+struct Segment {
+    pos: usize,
+    end: usize,
+    next: usize,
+    lf: usize,
+}
+
+/// How `extent` reads a region; see there.
+struct Reading {
+    continues: bool,
+    invisible: bool,
+    comment: bool,
+    scanning: bool,
+}
+
+/// What `run` knows about an assignment besides where it is.
+#[derive(Default)]
+struct Context {
+    commented: bool,
+    quoted_key: bool,
+    /// The line of the keep directive before it, or 0.
+    keep: usize,
+    after_break: bool,
+    whole_line: bool,
+}
+
+/// One pass over the input, one line segment at a time.
+///
+/// The output is the input minus the ranges passed to `cut`, in order.
+struct Stripper<'a> {
+    data: &'a [u8],
+    n: usize,
+    out: Vec<u8>,
+    kept_from: usize,
+    findings: Vec<Finding>,
+    notices: Vec<Notice>,
+    counted: usize,
+    counted_line: usize,
+    last: usize,
+    segmented: bool,
+    sh: Sh<'a>,
+    bom: bool,
+    drop_next: Option<usize>,
+    drop_kind: &'static str,
+    /// quote -> (searched from, found at)
+    closes: HashMap<u8, (usize, Option<usize>)>,
+    verdict_line: Option<usize>,
+    verdict: Option<bool>,
+    plain_upto: usize,
+}
+
+impl<'a> Stripper<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        let n = data.len();
+        Stripper {
+            data,
+            n,
+            out: Vec::with_capacity(n),
+            kept_from: 0,
+            findings: Vec::new(),
+            notices: Vec::new(),
+            counted: 0,
+            counted_line: 1,
+            // A region that runs to EOF stops before a final LF, as any value does.
+            last: if data.ends_with(b"\n") { n - 1 } else { n },
+            segmented: (0..n).any(|i| lone_break(data, i) > 0),
+            sh: Sh::new(data, 0),
+            bom: data.starts_with(BOM),
+            drop_next: None,
+            drop_kind: "",
+            closes: HashMap::new(),
+            verdict_line: None,
+            verdict: None,
+            plain_upto: 0,
+        }
+    }
+
+    fn cut(&mut self, start: usize, stop: usize) {
+        if start > self.kept_from {
+            let kept = slice(self.data, self.kept_from, start);
+            self.out.extend_from_slice(kept);
+        }
+        self.kept_from = stop;
+    }
+
+    fn line_at(&mut self, pos: usize) -> usize {
+        let counting = slice(self.data, self.counted, pos);
+        self.counted_line += counting.iter().filter(|&&c| c == b'\n').count();
+        self.counted = pos;
+        self.counted_line
+    }
+
+    fn notice(&mut self, line: usize, code: &'static str, key: Option<&str>) {
+        let entry = MESSAGES.iter().find(|(name, _)| *name == code);
+        let message = entry.map_or("", |(_, message)| message);
+        let message = match key {
+            Some(key) => format!("{key}: {message}"),
+            None => message.to_string(),
+        };
+        self.notices.push(Notice { line, code, message });
+    }
+
+    /// Bounds of the line terminator at `end` (an LF, or EOF).
+    fn terminator(&self, end: usize, floor: usize) -> (usize, usize) {
+        if end >= self.n {
+            (self.n, self.n)
+        } else if end > floor && self.data[end - 1] == b'\r' {
+            (end - 1, end + 1)
+        } else {
+            (end, end + 1)
+        }
+    }
+
+    /// The first `quote` from `start` not after a backslash.
+    fn close_quote(&mut self, quote: u8, start: usize) -> Option<usize> {
+        if let Some(&(from, found)) = self.closes.get(&quote) {
+            if from <= start && found.map_or(true, |found| start <= found) {
+                return found;
+            }
+        }
+        let data = self.data;
+        let mut close = find_byte(data, quote, start);
+        while let Some(at) = close.filter(|&at| at > 0 && data[at - 1] == b'\\') {
+            close = find_byte(data, quote, at + 1);
+        }
+        self.closes.insert(quote, (start, close));
+        close
+    }
+
+    /// Do docker and sh also read the comment segment at `pos` as a comment?
+    fn comment_survives(&mut self, pos: usize, phys: usize, seg_end: usize) -> bool {
+        if pos == phys {
+            // a `#` that starts its line: only sh's state matters
+            return self.sh.normal(phys);
+        }
+        let data = self.data;
+        if self.verdict_line != Some(phys) {
+            self.verdict_line = Some(phys);
+            self.plain_upto = phys;
+            // docker needs only whitespace before the line's first `#`.
+            let docker_from = if self.bom && phys == 0 { 3 } else { phys };
+            let docker_first = run_of(data, docker_from, docker_space);
+            self.verdict = if data.get(docker_first) != Some(&b'#') || !self.sh.normal(phys) {
+                Some(false)
+            } else if data.get(skip(data, phys, is_blank)) == Some(&b'#') {
+                Some(true)
+            } else {
+                None
+            };
+        }
+        // None: sh reads it as a comment only if it starts a word, or if the line
+        // holds nothing that lets a command assign anything.
+        if self.verdict.is_none() && self.plain_upto < seg_end {
+            if find_any(upto(data, seg_end), SH_COMMAND_SPECIAL, self.plain_upto).is_some() {
+                self.verdict = Some(false);
+            }
+            self.plain_upto = seg_end;
+        }
+        self.verdict != Some(false)
+    }
+
+    /// Where a value or dropped region from `start` ends, and its notice codes.
+    ///
+    /// Returns the LF that ends its last line (`self.n` at EOF). `lf` ends
+    /// the first line. `pending` are (quote, soft) pairs; a soft quote opens a
+    /// value only if it is closed. `continues`: backslash continuations apply.
+    /// `invisible`: some parser does not see the quotes, so the lines inside
+    /// them are still read. `comment`: the first line is a comment.
+    /// `scanning`: the first segment is a line no rule recognised.
+    ///
+    /// The region grows while any parser's reading extends it. `walk` and
+    /// `scan` only move forward, so the pass stays linear.
+    fn extent(
+        &mut self,
+        start: usize,
+        lf: usize,
+        mut pending: Vec<(usize, bool)>,
+        reading: Reading,
+    ) -> (usize, Vec<&'static str>) {
+        let Reading { continues, mut invisible, comment, mut scanning } = reading;
+        let data = self.data;
+        let (mut end, mut codes) = (lf, Vec::new());
+        let (mut walk, mut scan) = (start, start);
+        loop {
+            if let Some((opener, soft)) = pending.pop() {
+                let quote = data[opener];
+                // What the npm dotenv, python-dotenv and godotenv regexes find,
+                // and never before sh's closing quote.
+                let close = match self.close_quote(quote, opener + 1) {
+                    Some(close) => close,
+                    None if !soft => {
+                        codes.push("unterminated_quote");
+                        return (self.last, codes);
+                    }
+                    // Those regexes backtrack to the last matching quote, and
+                    // python-dotenv's quoted key and sh's '...' ignore backslashes.
+                    None => match data.iter().rposition(|&c| c == quote) {
+                        Some(close) if close > opener => close,
+                        _ => continue,
+                    },
+                };
+                if close > end {
+                    end = line_end(data, close);
+                }
+                if invisible || !clean_close(data, close + 1) {
+                    // Some parser reads past this quote, and godotenv and sh may
+                    // start another assignment right after it.
+                    scanning = scanning || !comment;
+                } else {
+                    // An escaped quote inside is where python-dotenv (`\\"`), sh
+                    // (`'...\'`) or npm dotenv's backtracking may close it instead.
+                    let alt = find_byte(upto(data, close), quote, opener + 1);
+                    walk = walk.max(alt.unwrap_or(close) + 1);
+                    scanning = alt.is_some();
+                }
+                continue;
+            }
+            let found = if walk < end { walk_match(upto(data, end), walk, scanning) } else { None };
+            if let Some((found_end, group)) = found {
+                // These lines matched no rule, so some parser does not see them.
+                (walk, scanning, invisible) = (found_end, true, true);
+                let at_line_start = group == Walked::LineStartQuote;
+                if group == Walked::SeparatorQuote
+                    || (at_line_start && quote_can_open(data, walk - 1))
+                {
+                    pending.push((walk - 1, at_line_start));
+                }
+                continue;
+            }
+            if let Some(begin) = find(data, BEGIN, scan, end) {
+                let Some(stop) = find(data, END, begin + BEGIN.len(), self.n) else {
+                    codes.push("pem_unterminated");
+                    return (self.last, codes);
+                };
+                scan = stop + END.len();
+                if stop > end {
+                    end = line_end(data, stop);
+                }
+            } else if continues
+                && end + 1 < self.n
+                && upto(data, end).ends_with(b"\\")
+                && odd_backslashes_before(data, end)
+                // sh does not continue a ` #` comment, and dotenv parsers never do.
+                && !(end == lf && sh_reads_line_alone(data, start, lf))
+            {
+                if !codes.contains(&"continuation") {
+                    codes.push("continuation");
+                }
+                scan = end;
+                end = line_end(data, end + 1);
+            } else {
+                return (end, codes);
+            }
+        }
+    }
+
+    /// Keep the line through its separator and drop the value.
+    fn assignment(
+        &mut self,
+        pos: usize,
+        sep_end: usize,
+        key: &str,
+        lf: usize,
+        cx: Context,
+    ) -> usize {
+        let data = self.data;
+        let line = upto(data, lf);
+        let mut openers = Vec::new();
+        if let Some(quote) = quote_after_space(line, sep_end) {
+            openers.push((quote, false));
+        }
+        let colon = data[sep_end - 1] == b':';
+        if !cx.commented && colon {
+            let equals = python_dotenv_equals(line, sep_end - 1);
+            if let Some(quote) = equals.and_then(|equals| quote_after_space(line, equals)) {
+                openers.push((quote, false));
+            }
+        }
+        // Quotes some parser does not see: in a comment, after `:` (python-dotenv),
+        // a quoted key (npm dotenv), a latin-1 BOM, a segment break, whitespace
+        // other than spaces and tabs (python-dotenv stops at a CR), a line ending
+        // in `:` (npm dotenv), or a backtick (python-dotenv).
+        let invisible = cx.commented
+            || openers.first().is_some_and(|&(first, _)| {
+                colon
+                    || cx.quoted_key
+                    || cx.after_break
+                    || (pos == 3 && data.starts_with(BOM))
+                    || data[first] == b'`'
+                    || !is_blank_only(slice(data, sep_end, first))
+                    || after_empty_colon(data, pos)
+            });
+        // A `-----BEGIN ` in the key is not looked for: the key would stay but
+        // its `-----END ` line would not, so a second pass would differ.
+        let (end, codes) = if !openers.is_empty()
+            || self.segmented
+            || line.ends_with(b"\\")
+            || find(data, BEGIN, sep_end, lf).is_some()
+        {
+            let reading = Reading {
+                continues: !cx.commented,
+                invisible,
+                comment: cx.commented,
+                scanning: false,
+            };
+            self.extent(sep_end, lf, openers, reading)
+        } else {
+            (lf, Vec::new())
+        };
+        if cx.keep > 0 {
+            // Judged on the line alone: the kept bytes are the only value bytes
+            // left, and a second pass must read them the same way.
+            if end == lf && cx.whole_line && sh_reads_line_alone(data, pos, lf) {
+                return (lf + 1).min(self.n);
+            }
+            self.notice(cx.keep, "keep_multiline", Some(key));
+        }
+        let (term_start, term_end) = self.terminator(end, sep_end);
+        if term_start == sep_end && codes.is_empty() {
+            return term_end;
+        }
+        let line = self.line_at(pos);
+        for code in codes {
+            self.notice(line, code, Some(key));
+        }
+        if term_start > sep_end {
+            self.cut(sep_end, term_start);
+            let value = slice(data, sep_end, term_start);
+            let kind = if find(value, BEGIN, 0, value.len()).is_some() {
+                "private_key_block"
+            } else if is_blank_only(value) {
+                "whitespace"
+            } else if cx.commented {
+                "commented_value"
+            } else {
+                "value"
+            };
+            let key = Some(key.to_string());
+            self.findings.push(Finding { line, kind, key });
+        }
+        term_end
+    }
+
+    /// Drop the segment and any region it opens.
+    ///
+    /// `first` is its first non-blank byte, or None for a comment line, where no
+    /// parser reads quotes.
+    fn drop(
+        &mut self,
+        seg: &Segment,
+        emitted: bool,
+        first: Option<usize>,
+        mut code: &'static str,
+    ) -> usize {
+        let data = self.data;
+        let (pos, segment) = (seg.pos, upto(data, seg.end));
+        let mut codes = Vec::new();
+        let (mut term_start, mut term_end) = (seg.end, seg.next);
+        let mut kind = "dropped_line";
+        if let Some(at) = drop_trigger(segment, pos) {
+            let mut openers = Vec::new();
+            if let Some(quote) = first.and_then(|first| line_start_quote(data, pos, first, seg.end))
+            {
+                openers.push((quote, true));
+            }
+            // A segment that looks like `KEY=` to some parser (`@@@="..."`,
+            // `1KEY: "..."`) keeps the rest of the physical line as its value for
+            // parsers that do not break the line here.
+            let sep = first.and(find_any(segment, b"=:", at));
+            let mid_line = seg.next <= seg.lf;
+            if !openers.is_empty()
+                || find(segment, BEGIN, at, seg.end).is_some()
+                || sep.is_some_and(|sep| mid_line || quote_after_separator(segment, sep))
+            {
+                let reading = Reading {
+                    continues: false,
+                    invisible: true,
+                    comment: false,
+                    scanning: first.is_some(),
+                };
+                let (end, extra) = self.extent(pos, seg.lf, openers, reading);
+                codes = extra;
+                (term_start, term_end) = self.terminator(end, pos);
+                if find(data, BEGIN, pos, term_start).is_some() {
+                    kind = "private_key_block";
+                    code = kind;
+                }
+            }
+        }
+        // After a kept segment the terminator stays, so the next line still
+        // starts a line and a second pass reads the same.
+        self.cut(pos, if emitted { term_start } else { term_end });
+        // Back-to-back dropped units are one finding, with the first one's notice.
+        if Some(pos) != self.drop_next || kind != self.drop_kind {
+            let line = self.line_at(pos);
+            self.findings.push(Finding { line, kind, key: None });
+            self.notice(line, code, None);
+        }
+        if !codes.is_empty() {
+            let line = self.line_at(pos);
+            for extra in codes {
+                self.notice(line, extra, None);
+            }
+        }
+        (self.drop_next, self.drop_kind) = (Some(term_end), kind);
+        term_end
+    }
+
+    fn run(mut self) -> StripResult {
+        let (data, n, bom) = (self.data, self.n, self.bom);
+        let mut pos = if bom { 3 } else { 0 };
+        if !bom && (data.starts_with(b"\xff\xfe") || data.starts_with(b"\xfe\xff")) {
+            self.notice(1, "utf16", None);
+        }
+        let mut keep_line = 0; // a keep directive waiting for its line
+        while pos < n {
+            let lf = find_byte(data, b'\n', pos).unwrap_or(n);
+            let cend = if pos < lf && lf < n && data[lf - 1] == b'\r' { lf - 1 } else { lf };
+            // sh and docker see the BOM as part of the first line, and a copied
+            // BOM counts as kept content: no later segment may be glued onto it.
+            let phys = if bom && pos == 3 { 0 } else { pos };
+            let (line_start, mut emitted) = (pos, phys != pos);
+            loop {
+                let line = upto(data, cend);
+                let brk = if self.segmented {
+                    (pos..cend).find(|&i| segment_break(line, i) > 0)
+                } else {
+                    None
+                };
+                let (end, next) = match brk {
+                    Some(at) => (at, at + segment_break(line, at)),
+                    None => (cend, lf + 1),
+                };
+                let seg = Segment { pos, end, next, lf };
+                let keep = std::mem::take(&mut keep_line);
+                let segment = upto(data, seg.end);
+                let first = skip(segment, pos, is_blank);
+                if keep > 0 && assignment_match(segment, pos).is_none() {
+                    self.notice(keep, "keep_unused", None);
+                }
+                if first == seg.end {
+                    (pos, emitted) = (seg.next, true);
+                } else if data[first] == b'#' {
+                    let comment = comment_match(segment, pos);
+                    if let Comment::Assignment(sep_end, key) = comment {
+                        let key = String::from_utf8_lossy(key);
+                        let cx = Context { commented: true, ..Context::default() };
+                        pos = self.assignment(pos, sep_end, &key, lf, cx);
+                    } else if find(segment, BEGIN, pos, seg.end).is_some() {
+                        pos = self.drop(&seg, emitted, None, "dropped_line");
+                    } else if !self.comment_survives(pos, phys, seg.end) {
+                        pos = self.drop(&seg, emitted, None, "not_a_comment");
+                    } else if comment == Comment::Keep && pos == line_start && brk.is_none() {
+                        keep_line = self.line_at(pos);
+                        pos = seg.next;
+                    } else {
+                        (pos, emitted) = (seg.next, true);
+                    }
+                } else if let Some((sep_end, key, quoted_key)) = assignment_match(segment, pos) {
+                    let key = String::from_utf8_lossy(key);
+                    let cx = Context {
+                        commented: false,
+                        quoted_key,
+                        keep,
+                        after_break: pos != line_start,
+                        whole_line: pos == line_start && brk.is_none(),
+                    };
+                    pos = self.assignment(pos, sep_end, &key, lf, cx);
+                } else {
+                    pos = self.drop(&seg, emitted, Some(first), "dropped_line");
+                }
+                if pos > lf || pos >= n {
+                    break;
+                }
+            }
+        }
+        if keep_line > 0 {
+            self.notice(keep_line, "keep_unused", None);
+        }
+        let rest = slice(data, self.kept_from, n);
+        self.out.extend_from_slice(rest);
+        StripResult { output: self.out, findings: self.findings, notices: self.notices }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn corpus() -> Vec<(String, Vec<u8>, Vec<u8>)> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+        let mut cases = Vec::new();
+        for entry in std::fs::read_dir(&dir).expect("tests/corpus") {
+            let path = entry.expect("corpus entry").path();
+            if path.extension().is_some_and(|ext| ext == "env") {
+                let name = path.file_stem().expect("name").to_string_lossy().into_owned();
+                let expected = std::fs::read(path.with_extension("expected")).expect(".expected");
+                cases.push((name, std::fs::read(&path).expect(".env"), expected));
+            }
+        }
+        cases.sort();
+        cases
+    }
+
+    fn findings(data: &[u8]) -> Vec<(usize, &'static str, Option<String>)> {
+        let result = strip(data);
+        result.findings.into_iter().map(|f| (f.line, f.kind, f.key)).collect()
+    }
+
+    fn codes(data: &[u8]) -> Vec<&'static str> {
+        strip(data).notices.into_iter().map(|n| n.code).collect()
+    }
+
+    fn is_subsequence(needle: &[u8], haystack: &[u8]) -> bool {
+        let mut rest = haystack.iter();
+        needle.iter().all(|byte| rest.any(|c| c == byte))
+    }
+
+    /// The contract every output keeps (tests/test_invariants.py).
+    fn assert_contract(data: &[u8]) {
+        let result = strip(data);
+        assert_eq!(result.output == data, result.findings.is_empty(), "{data:?}");
+        assert!(is_subsequence(&result.output, data), "{data:?}");
+        assert_eq!(strip(&result.output).output, result.output, "{data:?}");
+    }
+
+    #[test]
+    fn corpus_strips_to_expected() {
+        let cases = corpus();
+        assert!(cases.len() >= 130);
+        for (name, data, expected) in &cases {
+            assert_eq!(&strip(data).output, expected, "{name}");
+            assert_contract(data);
+        }
+    }
+
+    #[test]
+    fn plain_assignment() {
+        let expected = StripResult {
+            output: b"A=\n".to_vec(),
+            findings: vec![Finding { line: 1, kind: "value", key: Some("A".into()) }],
+            notices: vec![],
+        };
+        assert_eq!(strip(b"A=1\n"), expected);
+    }
+
+    #[test]
+    fn findings_have_lines_kinds_and_keys() {
+        let key = |k: &str| Some(k.to_string());
+        assert_eq!(findings(b"#A=1\n"), [(1, "commented_value", key("A"))]);
+        assert_eq!(
+            findings(b"A= \nB=\t\n"),
+            [(1, "whitespace", key("A")), (2, "whitespace", key("B"))]
+        );
+        assert_eq!(
+            findings(b"x\rA=1\ny\n\nB=2\n"),
+            [
+                (1, "dropped_line", None),
+                (1, "value", key("A")),
+                (2, "dropped_line", None),
+                (4, "value", key("B"))
+            ]
+        );
+        assert_eq!(
+            findings(b"K=-----BEGIN X-----\nabc\n-----END X-----\nN=1\n"),
+            [(1, "private_key_block", key("K")), (4, "value", key("N"))]
+        );
+    }
+
+    #[test]
+    fn notices() {
+        assert_eq!(codes(b"# dotenv-stripout: keep\n\nA=1\n"), ["keep_unused"]);
+        assert_eq!(codes(b"# dotenv-stripout: keep\nA='x\ny'\n"), ["keep_multiline"]);
+        assert_eq!(codes(b"A=x\\\ny\n"), ["continuation"]);
+        assert_eq!(codes(b"A=-----BEGIN x\n"), ["pem_unterminated"]);
+        assert_eq!(codes(&[0xff, 0xfe, b'A', 0]), ["utf16", "dropped_line"]);
+        assert_eq!(codes(b"A='x\n# c\n"), ["unterminated_quote"]);
+        assert_eq!(codes(b"A=$(x\n# c\n"), ["not_a_comment"]);
+        let result = strip(b"API_TOKEN=\"never closed\nB=2\n");
+        let message = "API_TOKEN: quote is never closed; removed everything to the end of the file";
+        assert_eq!(
+            result.notices,
+            [Notice { line: 1, code: "unterminated_quote", message: message.into() }]
+        );
+    }
+
+    #[test]
+    fn keep_directive_keeps_its_line() {
+        let data = b"# dotenv-stripout: keep\nA=1\nB=2\n";
+        assert_eq!(strip(data).output, b"# dotenv-stripout: keep\nA=1\nB=\n");
+    }
+
+    #[test]
+    fn sh_nul_after_backslash_in_double_quotes() {
+        // The only line of strip.py the Python differential sweeps rarely reach.
+        assert_eq!(strip(b"A=\"\\\x00\"\n# c\n").output, b"A=\n");
+    }
+
+    /// A small xorshift generator: no dependencies.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
+
+    #[test]
+    fn byte_soup_never_panics_and_keeps_the_contract() {
+        #[rustfmt::skip]
+        let tokens: [&[u8]; 34] = [
+            b"A", b"KEY", b"1K", b"@@", b"export ", b"=", b":", b" ", b"\t", b"#", b"# ", b"'", b"\"",
+            b"`", b"\\", b"\n", b"\r", b"\r\n", b"\x00", b"\xe2\x80\xa8", b"\xc2\xa0", b"\x0c",
+            b"\xef\xbb\xbf", b"\xff\xfe", b"-----BEGIN ", b"-----END ", b"# dotenv-stripout: keep\n",
+            b"$", b"{", b"}", b"(", b"<", b"x", b"\xe2\x80",
+        ];
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..20_000 {
+            let mut data = Vec::new();
+            for _ in 0..rng.below(40) {
+                data.extend_from_slice(tokens[rng.below(tokens.len())]);
+            }
+            assert_contract(&data);
+        }
+    }
+
+    // --- the regex translations ---
+
+    #[test]
+    fn assignment_match_backtracks_out_of_export() {
+        let key = |s: &'static [u8]| assignment_match(s, 0);
+        assert_eq!(key(b"  A = 1"), Some((5, &b"A"[..], false)));
+        assert_eq!(key(b"export A=1"), Some((9, &b"A"[..], false)));
+        assert_eq!(key(b"export=1"), Some((7, &b"export"[..], false)));
+        assert_eq!(key(b"export :1"), Some((8, &b"export"[..], false)));
+        assert_eq!(key(b"export\t'A.b-c':"), Some((15, &b"A.b-c"[..], true)));
+        assert_eq!(key(b"\"A\" =x"), Some((5, &b"A"[..], true)));
+        assert_eq!(key(b"export A B=1"), None);
+        assert_eq!(key(b"'A\"=1"), None);
+        assert_eq!(key(b"1A=1"), None);
+        assert_eq!(key(b"A"), None);
+    }
+
+    #[test]
+    fn comment_match_alternatives() {
+        assert_eq!(comment_match(b" ## dotenv-stripout:keep \t", 0), Comment::Keep);
+        assert_eq!(comment_match(b"# dotenv-stripout: keep x", 0), Comment::Other);
+        assert_eq!(comment_match(b"# A=1", 0), Comment::Assignment(4, b"A"));
+        assert_eq!(
+            comment_match(b"#\xc2\xa0# \xc2\xa0export K = 1", 0),
+            Comment::Assignment(17, b"K")
+        );
+        assert_eq!(comment_match(b"# export=1", 0), Comment::Assignment(9, b"export"));
+        assert_eq!(comment_match(b"#A_1 :x", 0), Comment::Assignment(6, b"A_1"));
+        assert_eq!(comment_match(b"# NOTE: x", 0), Comment::Other);
+        assert_eq!(comment_match(b"# A.B: x", 0), Comment::Other);
+        assert_eq!(comment_match(b"\xc2\xa0# A=1", 0), Comment::Other);
+    }
+
+    #[test]
+    fn space_classes() {
+        let spaces: &[u8] = b" \t\x0b\x0c\x1c\x1f\x85\xa0\xc2\x85\xc2\xa0\xe1\x9a\x80\xe2\x80\x80\xe2\x80\x8a\xe2\x80\xaf\xe2\x81\x9f\xe3\x80\x80\xef\xbb\xbfx";
+        assert_eq!(run_of(spaces, 0, one_space), spaces.len() - 1);
+        assert_eq!(run_of(b"\r\xe2\x80\xa8 \xe2\x80\xa9'", 0, run_space), 8);
+        assert_eq!(run_of(b"\xe2\x80\xa8", 0, one_space), 0);
+        assert_eq!(run_of(b"\n\r\xe2\x80\xa8\xc2\xa0\x1c", 0, docker_space), 7);
+        assert_eq!(lone_break(b"\r\n", 0), 0);
+        assert_eq!(lone_break(b"\r", 0), 1);
+        assert_eq!(segment_break(b"\r\n", 0), 1);
+    }
+
+    #[test]
+    fn python_dotenv_equals_takes_the_longest_key() {
+        assert_eq!(python_dotenv_equals(b":B=\"x", 0), Some(3));
+        assert_eq!(python_dotenv_equals(b":B \xc2\xa0= ", 0), Some(6));
+        assert_eq!(python_dotenv_equals(b":B\xc2\xa0=", 0), Some(5));
+        assert_eq!(python_dotenv_equals(b": B=", 0), None);
+        assert_eq!(python_dotenv_equals(b":B#=", 0), None);
+    }
+
+    #[test]
+    fn quote_matches() {
+        assert_eq!(quote_after_space(b" \r\"", 0), Some(2));
+        assert_eq!(quote_after_space(b" x\"", 0), None);
+        assert_eq!(line_start_quote_match(b" export\xc2\xa0'", 0), Some(9));
+        assert_eq!(line_start_quote_match(b"export'", 0), None);
+        assert!(quote_after_separator(b"a=b: `", 0));
+        assert!(!quote_after_separator(b"a=b `", 0));
+        assert_eq!(drop_trigger(b"ab-----BEGIN x", 0), Some(2));
+        assert_eq!(drop_trigger(b"ab-----BEGIN", 0), None);
+    }
+
+    #[test]
+    fn walk_match_groups() {
+        assert_eq!(walk_match(b"x\n  '", 0, false), Some((5, Walked::LineStartQuote)));
+        assert_eq!(walk_match(b"x\nexport y", 0, false), Some((9, Walked::Plain)));
+        assert_eq!(walk_match(b"a= \"b", 0, false), None);
+        assert_eq!(walk_match(b"a= \"b", 0, true), Some((4, Walked::SeparatorQuote)));
+        // A CRLF breaks the line at its LF, but `\r(?!\n)` sees the cut-off
+        // end, as Python's lookahead does.
+        assert_eq!(walk_match(b"x\r\n", 0, false), Some((3, Walked::Plain)));
+        assert_eq!(walk_match(&b"x\r\n"[..2], 0, false), Some((2, Walked::Plain)));
+    }
+
+    #[test]
+    fn sh_patterns() {
+        assert_eq!(sh_quiet_lines(b"a b\n  # '\nc$\n", 0), 10);
+        assert_eq!(sh_quiet_lines(b"a b", 0), 0);
+        assert_eq!(sh_plain_brace(b"${A_1}x", 0), Some(6));
+        assert_eq!(sh_plain_brace(b"${1}", 0), None);
+        assert_eq!(blank_or_comment_end(b" # x\ry", 0), 4);
+    }
+}
