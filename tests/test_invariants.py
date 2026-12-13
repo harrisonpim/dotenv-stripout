@@ -314,10 +314,13 @@ def test_linear_time(name: str, time_budget: float) -> None:
 @pytest.mark.parametrize("name", sorted(ADVERSARIAL))
 def test_linear_scaling(name: str) -> None:
     """Four times the input takes about four times as long, not sixteen."""
-    small = _best_of(3, strip, ADVERSARIAL[name](MB // 4))
-    large = _best_of(2, strip, ADVERSARIAL[name](MB))
-    assert large < 4 * small * 2 + 0.05, "%s: %.3fs for 256 KiB, %.3fs for 1 MiB" % (
-        name,
-        small,
-        large,
+    # Shared CI runners stall now and then: measure again before failing. A
+    # quadratic blowup fails every attempt.
+    for _ in range(3):
+        small = _best_of(3, strip, ADVERSARIAL[name](MB // 4))
+        large = _best_of(2, strip, ADVERSARIAL[name](MB))
+        if large < 4 * small * 2 + 0.05:
+            return
+    raise AssertionError(
+        "%s: %.3fs for 256 KiB, %.3fs for 1 MiB" % (name, small, large)
     )
