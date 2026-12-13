@@ -11,7 +11,7 @@ use std::process::ExitCode;
 
 use dotenv_stripout::check::{self, display_path};
 use dotenv_stripout::install::{self, InstallOptions, Scope};
-use dotenv_stripout::{emit_out, git, strip, Error};
+use dotenv_stripout::{emit_out, git, status, strip, Error};
 
 const MAX_INPUT: usize = 64 * 1024 * 1024;
 const ISSUES: &str = "https://github.com/harrisonpim/dotenv-stripout/issues";
@@ -503,7 +503,7 @@ fn run_command(command: Command) -> Result<ExitCode, Error> {
         Command::Check { rev, require_filter } => check::run_check(rev.as_deref(), require_filter),
         Command::Install(options) => install::install(&options).map(|()| ExitCode::SUCCESS),
         Command::Uninstall(scope) => install::uninstall(scope).map(|()| ExitCode::SUCCESS),
-        Command::Status { global } => install::status(global),
+        Command::Status { global } => status::status(global),
     }
 }
 
@@ -551,7 +551,7 @@ fn status_summary() -> String {
             return "Status: not inside a git repository (see `dotenv-stripout status --global`)."
                 .into()
         }
-        Ok(Some(_)) => install::diagnose(false),
+        Ok(Some(_)) => status::diagnose(false),
         Err(error) => Err(error),
     };
     match diagnosis {

@@ -1,8 +1,10 @@
 //! A git clean filter that removes the values from .env files.
 
+pub mod attributes;
 pub mod check;
 pub mod git;
 pub mod install;
+pub mod status;
 pub mod strip;
 
 use std::fmt;
@@ -55,4 +57,12 @@ pub fn emit_out(text: &str) {
 
 pub fn emit_err(text: &str) {
     let _ = writeln!(std::io::stderr().lock(), "{text}");
+}
+
+/// Print a warning to stderr, with one path per line under it.
+pub fn warn(text: &str, paths: &[Vec<u8>]) {
+    emit_err(&format!("warning: {text}"));
+    for path in paths {
+        emit_err(&format!("    {}", check::display_path(path)));
+    }
 }

@@ -409,7 +409,7 @@ pub fn run_check(rev: Option<&str>, require_filter: bool) -> Result<ExitCode, Er
 
     let mut problems = Vec::new();
     if require_filter {
-        problems = crate::install::driver_problems(&cwd, &attributes)?;
+        problems = crate::status::driver_problems(&cwd, &attributes)?;
         for problem in &problems {
             emit_err(&format!("dotenv-stripout: filter not installed: {problem}"));
         }
