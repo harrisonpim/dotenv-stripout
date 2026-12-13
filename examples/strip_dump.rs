@@ -32,10 +32,10 @@ fn dump(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
             Some(key) => format!("'{key}'"),
             None => "None".to_string(),
         };
-        writeln!(out, "finding {} {} {key}", finding.line, finding.kind)?;
+        writeln!(out, "finding {} {} {key}", finding.line, finding.kind.name())?;
     }
     for notice in &result.notices {
-        writeln!(out, "notice {} {} {}", notice.line, notice.code, notice.message)?;
+        writeln!(out, "notice {} {} {}", notice.line, notice.code.name(), notice.message)?;
     }
     writeln!(out, "end")
 }

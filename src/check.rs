@@ -4,9 +4,10 @@
 use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use crate::git::{self, At};
-use crate::strip::{strip, Finding};
+use crate::strip::{strip, Code, Finding, Kind};
 use crate::{emit_err, emit_out, Error};
 
 pub const REGULAR_MODES: &[&str] = &["100644", "100755"];
@@ -16,7 +17,7 @@ pub const PROBE_PATHS: &[&[u8]] = &[b".env", b".env.local"];
 pub const ENV_PATHSPECS: &[&str] = &[":(icase)*.env", ":(icase)*.env.*"];
 
 // Notices that only repeat a finding.
-const REPEATED_NOTICES: &[&str] = &["dropped_line", "private_key_block"];
+const REPEATED_NOTICES: &[Code] = &[Code::DroppedLine, Code::PrivateKeyBlock];
 
 /// `path` is relative to the top of the work tree, as git stores it.
 #[derive(Debug, Clone)]
@@ -29,12 +30,14 @@ pub struct Entry {
 }
 
 /// `messages` and `warnings` are ":line: text" (or ": text") to follow the
-/// path; `kinds` says what the messages report.
+/// path; `kinds` says what the messages report. `unfilterable` blobs are ones
+/// the filter itself refuses: missing or over 64 MiB.
 pub struct Failure {
     pub entry: Entry,
     pub messages: Vec<String>,
     pub warnings: Vec<String>,
-    pub kinds: Vec<String>,
+    pub kinds: Vec<Kind>,
+    pub unfilterable: bool,
 }
 
 pub type Attributes = HashMap<Vec<u8>, String>;
@@ -51,7 +54,7 @@ fn partition(data: &[u8], separator: u8) -> (&[u8], &[u8]) {
 }
 
 fn words(data: &[u8]) -> Vec<&[u8]> {
-    data.split(|b| b.is_ascii_whitespace()).filter(|w| !w.is_empty()).collect()
+    data.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty()).collect()
 }
 
 /// Index entries (GIT_INDEX_FILE is honoured), from the top level.
@@ -107,9 +110,7 @@ pub fn is_candidate(entry: &Entry, attribute: Option<&str>) -> bool {
     }
     match attribute {
         Some(git::DRIVER) => true,
-        None | Some("unspecified") | Some("set") => {
-            git::is_candidate_name(&git::basename(&entry.path))
-        }
+        None | Some("unspecified" | "set") => git::is_candidate_name(&git::basename(&entry.path)),
         _ => false, // another filter, or -filter
     }
 }
@@ -117,12 +118,11 @@ pub fn is_candidate(entry: &Entry, attribute: Option<&str>) -> bool {
 pub fn finding_message(finding: &Finding) -> String {
     let key = finding.key.as_deref().unwrap_or("value");
     let text = match finding.kind {
-        "value" => format!("{key} has a value"),
-        "commented_value" => format!("commented-out {key} has a value"),
-        "whitespace" => format!("{key} has trailing whitespace"),
-        "dropped_line" => "unrecognised line".to_string(),
-        "private_key_block" => "contains a private key block".to_string(),
-        _ => "value removed".to_string(),
+        Kind::Value => format!("{key} has a value"),
+        Kind::CommentedValue => format!("commented-out {key} has a value"),
+        Kind::Whitespace => format!("{key} has trailing whitespace"),
+        Kind::DroppedLine => "unrecognised line".to_string(),
+        Kind::PrivateKeyBlock => "contains a private key block".to_string(),
     };
     format!(":{}: {text}", finding.line)
 }
@@ -131,23 +131,26 @@ fn failure(
     entry: &Entry,
     messages: Vec<String>,
     warnings: Vec<String>,
-    kinds: Vec<String>,
+    kinds: Vec<Kind>,
 ) -> Failure {
-    Failure { entry: entry.clone(), messages, warnings, kinds }
+    Failure { entry: entry.clone(), messages, warnings, kinds, unfilterable: false }
+}
+
+fn unfilterable(entry: &Entry, message: &str) -> Failure {
+    Failure { unfilterable: true, ..failure(entry, vec![message.to_string()], vec![], vec![]) }
 }
 
 /// The failure for one candidate, or None if its blob is already stripped.
 pub fn examine(entry: &Entry, blob: Option<&[u8]>) -> Option<Failure> {
     let blob = match blob {
         None => {
-            let message = ": could not read the blob (missing object)".to_string();
-            return Some(failure(entry, vec![message], vec![], vec!["unreadable".into()]));
+            return Some(unfilterable(entry, ": could not read the blob (missing object)"));
         }
         Some(blob) => blob,
     };
     if blob.len() > MAX_BLOB {
-        let message = ": larger than 64 MiB; the filter refuses to commit it".to_string();
-        return Some(failure(entry, vec![message], vec![], vec!["too_large".into()]));
+        let message = ": larger than 64 MiB; the filter refuses to commit it";
+        return Some(unfilterable(entry, message));
     }
     let result = strip(blob);
     let warnings: Vec<String> = result
@@ -158,7 +161,7 @@ pub fn examine(entry: &Entry, blob: Option<&[u8]>) -> Option<Failure> {
         .collect();
     if result.output != blob {
         let messages = result.findings.iter().map(finding_message).collect();
-        let kinds = result.findings.iter().map(|f| f.kind.to_string()).collect();
+        let kinds = result.findings.iter().map(|f| f.kind).collect();
         return Some(failure(entry, messages, warnings, kinds));
     }
     if !warnings.is_empty() {
@@ -305,12 +308,11 @@ enum Held {
 }
 
 fn summary(failures: &[&Failure]) -> Held {
-    let kinds: Vec<&str> =
-        failures.iter().flat_map(|f| f.kinds.iter().map(String::as_str)).collect();
-    if !kinds.is_empty() && kinds.iter().all(|&k| k == "whitespace") {
+    let kinds: Vec<Kind> = failures.iter().flat_map(|f| f.kinds.iter().copied()).collect();
+    if !kinds.is_empty() && kinds.iter().all(|&k| k == Kind::Whitespace) {
         return Held::Whitespace;
     }
-    if kinds.contains(&"dropped_line") {
+    if kinds.contains(&Kind::DroppedLine) {
         return Held::Unrecognised;
     }
     Held::Values
@@ -397,7 +399,7 @@ fn advise_restaging(cwd: &Path, failed: &[Vec<u8>], attributes: &Attributes) -> 
     Ok(())
 }
 
-pub fn run_check(rev: Option<&str>, require_filter: bool) -> Result<i32, Error> {
+pub fn run_check(rev: Option<&str>, require_filter: bool) -> Result<ExitCode, Error> {
     git::require_version()?;
     let extra: &[&[u8]] = if require_filter { PROBE_PATHS } else { &[] };
     let (cwd, failures, attributes) = find_failures(rev, extra)?;
@@ -405,7 +407,7 @@ pub fn run_check(rev: Option<&str>, require_filter: bool) -> Result<i32, Error> 
 
     let mut problems = Vec::new();
     if require_filter {
-        problems = crate::install::driver_problems(&cwd, &attributes)?;
+        problems = crate::status::driver_problems(&cwd, &attributes)?;
         for problem in &problems {
             emit_err(&format!("dotenv-stripout: filter not installed: {problem}"));
         }
@@ -439,7 +441,7 @@ pub fn run_check(rev: Option<&str>, require_filter: bool) -> Result<i32, Error> 
             }
         }
     }
-    Ok(if !failed.is_empty() || !problems.is_empty() { 1 } else { 0 })
+    Ok(if failed.is_empty() && problems.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
 #[cfg(test)]

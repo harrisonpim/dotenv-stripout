@@ -67,6 +67,10 @@ jobs:
         run: cargo fmt --check
       - name: cargo clippy
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: cargo doc
+        run: cargo doc --locked --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
       - name: cargo test
         run: cargo test --locked
       - name: Build the release binary
