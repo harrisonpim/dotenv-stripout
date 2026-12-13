@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 from helpers_git import (
+    BIN,
     Sandbox,
     make_sandbox,
     python_only,
@@ -374,7 +375,7 @@ def test_default_install_records_the_path_found_on_path(sandbox: Sandbox) -> Non
     assert recorded == str(link_dir / "dotenv-stripout")  # the symlink, not its target
 
 
-def test_default_install_without_an_executable_exits_3(sandbox: Sandbox) -> None:
+def test_default_install_without_an_executable_on_path(sandbox: Sandbox) -> None:
     only_git = sandbox.root / "only-git"
     only_git.mkdir()
     git_path = (
@@ -386,6 +387,12 @@ def test_default_install_without_an_executable_exits_3(sandbox: Sandbox) -> None
     repo = sandbox.init_repo()
     config = (repo / ".git" / "config").read_bytes()
     proc = sandbox.cli("install", cwd=repo, env=dict(os.environ, PATH=str(only_git)))
+    if BIN:
+        # The binary knows where it is, and records that.
+        assert_ok(proc)
+        assert sandbox.out("config", "filter.dotenvstripout.clean", cwd=repo) == BIN
+        return
+    # Python run as `python -c` has no executable of its own to record.
     assert_ok(proc, 3)
     assert b"cannot find the `dotenv-stripout` executable" in proc.stderr
     assert b"--command CMD" in proc.stderr
