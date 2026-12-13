@@ -134,14 +134,14 @@ pub fn strip(data: &[u8]) -> StripResult {
     Stripper::new(data).run()
 }
 
-// --- byte searches, with Python's clamped bounds ---------------------------------
+// --- byte searches -----------------------------------------------------------------
 
-/// `data[..end]`, clamped as a Python slice is.
+/// `data[..end]`, or all of it if `end` is past the end.
 fn upto(data: &[u8], end: usize) -> &[u8] {
     &data[..end.min(data.len())]
 }
 
-/// `data[start:end]`, clamped as a Python slice is.
+/// `data[start..end]`, clamped to the data: empty if `start` is past `end`.
 fn slice(data: &[u8], start: usize, end: usize) -> &[u8] {
     upto(data, end).get(start..).unwrap_or(&[])
 }
@@ -156,7 +156,7 @@ fn find_any(data: &[u8], set: &[u8], start: usize) -> Option<usize> {
     found.map(|i| start + i)
 }
 
-/// `data.find(needle, start, end)`.
+/// The first `needle` that starts at or after `start` and ends by `end`.
 fn find(data: &[u8], needle: &[u8], start: usize, end: usize) -> Option<usize> {
     let hay = upto(data, end);
     let first = *needle.first()?;
@@ -219,13 +219,15 @@ fn is_quote(s: &[u8], i: usize) -> bool {
     matches!(s.get(i), Some(b'\'' | b'"' | b'`'))
 }
 
-// --- the Python regexes, one function each ----------------------------------------
+// --- matchers ---------------------------------------------------------------------
 //
-// Each takes the input already cut at the regex's `endpos`, so lookaheads and
-// `\Z` see that as the end, as Python's do.
+// Each matches at a position in a slice that ends where the match must stop, so
+// "end of input" in a pattern below means the end of that slice. The patterns
+// are written as regexes over bytes.
 
-/// `_ONE_SPACE`: whitespace some parser skips before an opening quote: Python's
-/// str whitespace and JavaScript's `\s` (BOM included), as UTF-8 and as latin-1.
+/// One unit of whitespace that some parser skips before an opening quote:
+/// python-dotenv's (Python str) whitespace and npm dotenv's (JavaScript `\s`,
+/// BOM included), as UTF-8 and as latin-1. Returns its length, or 0.
 fn one_space(s: &[u8], i: usize) -> usize {
     match s.get(i..).unwrap_or(&[]) {
         [b' ' | b'\t' | 0x0b | 0x0c | 0x1c..=0x1f | 0x85 | 0xa0, ..] => 1,
@@ -237,7 +239,7 @@ fn one_space(s: &[u8], i: usize) -> usize {
     }
 }
 
-/// `_SEGMENT_BREAK`: `\r|\xe2\x80[\xa8\xa9]`.
+/// A segment break, `\r|\xe2\x80[\xa8\xa9]`: its length, or 0.
 fn segment_break(s: &[u8], i: usize) -> usize {
     match s.get(i..).unwrap_or(&[]) {
         [b'\r', ..] => 1,
@@ -246,7 +248,7 @@ fn segment_break(s: &[u8], i: usize) -> usize {
     }
 }
 
-/// `_ANY_SEGMENT_BREAK`: `\r(?!\n)|\xe2\x80[\xa8\xa9]`.
+/// A segment break that is not part of a CRLF, `\r(?!\n)|\xe2\x80[\xa8\xa9]`.
 fn lone_break(s: &[u8], i: usize) -> usize {
     match s.get(i..).unwrap_or(&[]) {
         [b'\r', b'\n', ..] => 0,
@@ -254,8 +256,8 @@ fn lone_break(s: &[u8], i: usize) -> usize {
     }
 }
 
-/// The unit of `_SPACE_RUN`: after a separator npm dotenv's `\s` also crosses a
-/// lone CR, U+2028 and U+2029.
+/// Whitespace after a separator: npm dotenv's `\s` also crosses a lone CR,
+/// U+2028 and U+2029.
 fn run_space(s: &[u8], i: usize) -> usize {
     match one_space(s, i) {
         0 => segment_break(s, i),
@@ -263,7 +265,7 @@ fn run_space(s: &[u8], i: usize) -> usize {
     }
 }
 
-/// The unit of `_DOCKER_SPACE`: Go's unicode.IsSpace, as UTF-8.
+/// Whitespace as docker reads it: Go's unicode.IsSpace, as UTF-8.
 fn docker_space(s: &[u8], i: usize) -> usize {
     match s.get(i..).unwrap_or(&[]) {
         [b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | b' ', ..] => 1,
@@ -275,8 +277,8 @@ fn docker_space(s: &[u8], i: usize) -> usize {
     }
 }
 
-/// A `[ \t]` or a no-break space (`\xc2\xa0`), or a `#`: the doubled comment
-/// markers of `_COMMENT`.
+/// A `[ \t]`, a no-break space (`\xc2\xa0`) or a `#`: what may repeat after the
+/// `#` that opens a comment (`# # KEY=`).
 fn comment_marker(s: &[u8], i: usize) -> usize {
     match s.get(i..).unwrap_or(&[]) {
         [b' ' | b'\t' | b'#', ..] => 1,
@@ -285,7 +287,7 @@ fn comment_marker(s: &[u8], i: usize) -> usize {
     }
 }
 
-/// The end of a `_KEY` (`[A-Za-z_][A-Za-z0-9_.-]*`) at `i`.
+/// The end of a key, `[A-Za-z_][A-Za-z0-9_.-]*`, at `i`.
 fn key_end(s: &[u8], i: usize) -> Option<usize> {
     byte_is(s, i, is_key_start).then(|| skip(s, i + 1, is_key_byte))
 }
@@ -302,14 +304,14 @@ fn export_blanks(s: &[u8], i: usize) -> Option<usize> {
     blank.then(|| skip(s, i + 6, is_blank))
 }
 
-/// `_EXPORT` when it is not empty: `export(?:_ONE_SPACE)+`.
+/// `export` and the whitespace after it (see `one_space`): where the key starts.
 fn export_spaces(s: &[u8], i: usize) -> Option<usize> {
     let spaced = starts(s, i, b"export") && one_space(s, i + 6) > 0;
     spaced.then(|| run_of(s, i + 6, one_space))
 }
 
-/// `_ASSIGNMENT` at `pos`: where the separator ends, the key, and whether the
-/// key was quoted.
+/// An assignment, `[ \t]*(export[ \t]+)?KEY[ \t]*[=:]` with the key optionally
+/// quoted, at `pos`: where the separator ends, the key, and whether it was quoted.
 fn assignment_match(s: &[u8], pos: usize) -> Option<(usize, &[u8], bool)> {
     let indent = skip(s, pos, is_blank);
     let exported = export_blanks(s, indent).and_then(|key| key_and_separator(s, key));
@@ -338,13 +340,12 @@ enum Comment<'a> {
     Keep,
     /// A commented-out assignment: where its separator ends, and its key.
     Assignment(usize, &'a [u8]),
-    /// Anything else, matched by `_COMMENT` or not.
+    /// Any other comment.
     Other,
 }
 
-/// `_COMMENT` at `pos`, with `_snake_case` applied to a `# UPPER_KEY:` key.
-///
-/// The keep directive, or a commented-out `# KEY=` or `# UPPER_KEY:`. Editors
+/// The comment at `pos`: the keep directive, a commented-out `# KEY=` or
+/// `# UPPER_KEY:` (see `snake_case`), or anything else. Editors
 /// toggling comments produce `# # KEY=`; macOS types a no-break space on Option+Space.
 fn comment_match(s: &[u8], pos: usize) -> Comment<'_> {
     let hash = skip(s, pos, is_blank);
@@ -392,7 +393,7 @@ fn commented_key(s: &[u8], i: usize, sep: u8) -> Option<(&[u8], usize)> {
     Some((&s[i..key], end))
 }
 
-/// `_BLANK_OR_COMMENT` (`[ \t]*(?:#[^\r\n]*)?`) at `i`: its end.
+/// The end of `[ \t]*(?:#[^\r\n]*)?` at `i`: blanks and an optional comment.
 fn blank_or_comment_end(data: &[u8], i: usize) -> usize {
     let i = skip(data, i, is_blank);
     if data.get(i) == Some(&b'#') {
@@ -401,23 +402,23 @@ fn blank_or_comment_end(data: &[u8], i: usize) -> usize {
     i
 }
 
-/// `_PYTHON_DOTENV_EQUALS` at `i`: the end of the `=`.
+/// The `=` python-dotenv finds after a `KEY:` at `i`: the end of the `=`.
 ///
-/// `(?=([^=#\s]*))\1` takes the longest key, atomically; bytes patterns' `\s`
-/// is `[ \t\n\r\f\v]`.
+/// python-dotenv takes the longest key (`[^=# \t\n\r\f\v]*`) without
+/// backtracking, then whitespace, then `=`.
 fn python_dotenv_equals(s: &[u8], i: usize) -> Option<usize> {
     let key = skip(s, i, |c| !b"=# \t\n\r\x0b\x0c".contains(&c));
     let at = run_of(s, key, one_space);
     (s.get(at) == Some(&b'=')).then_some(at + 1)
 }
 
-/// `_QUOTE_AFTER_SPACE` at `i`: the quote.
+/// A quote after whitespace (see `run_space`) at `i`: the quote.
 fn quote_after_space(s: &[u8], i: usize) -> Option<usize> {
     let at = run_of(s, i, run_space);
     is_quote(s, at).then_some(at)
 }
 
-/// `_LINE_START_QUOTE` at `pos`: the quote.
+/// A quote at the start of a line, after whitespace and an optional `export`: the quote.
 fn line_start_quote_match(s: &[u8], pos: usize) -> Option<usize> {
     let at = run_of(s, pos, run_space);
     if is_quote(s, at) {
@@ -426,17 +427,18 @@ fn line_start_quote_match(s: &[u8], pos: usize) -> Option<usize> {
     export_spaces(s, at).filter(|&quote| is_quote(s, quote))
 }
 
-/// `_QUOTE_AFTER_SEPARATOR`, searched from `start`.
+/// Is there a `=` or `:` followed by a quote (see `quote_after_space`) from `start`?
 fn quote_after_separator(s: &[u8], start: usize) -> bool {
     (start..s.len()).any(|i| b"=:".contains(&s[i]) && quote_after_space(s, i + 1).is_some())
 }
 
-/// `_DROP_TRIGGER`, searched from `start`.
+/// The first byte from `start` that can open a value in a dropped line: a
+/// separator, a quote, or `-----BEGIN `.
 fn drop_trigger(s: &[u8], start: usize) -> Option<usize> {
     (start..s.len()).find(|&i| b"=:'\"`".contains(&s[i]) || starts(s, i, BEGIN))
 }
 
-/// The groups of `_WALK_SCAN` (`_WALK_SKIP` has only the first).
+/// What `walk_match` found.
 #[derive(Debug, PartialEq)]
 enum Walked {
     Plain,
@@ -444,8 +446,8 @@ enum Walked {
     SeparatorQuote,
 }
 
-/// `_WALK_SKIP`, or `_WALK_SCAN` when `scanning`, searched from `start`: the
-/// match's end and the group that matched.
+/// The next line start from `start` (and, when `scanning`, the next quote after
+/// a separator): where it ends and what it was.
 fn walk_match(s: &[u8], start: usize, scanning: bool) -> Option<(usize, Walked)> {
     for i in start..s.len() {
         let line_break = if s[i] == b'\n' { 1 } else { lone_break(s, i) };
@@ -461,7 +463,8 @@ fn walk_match(s: &[u8], start: usize, scanning: bool) -> Option<(usize, Walked)>
     None
 }
 
-/// The rest of `_LINE_START` after its line break: `_INLINE_SPACE _EXPORT (['"`])?`.
+/// A line start after its line break: whitespace, an optional `export`, and an
+/// optional quote.
 fn line_start(s: &[u8], i: usize) -> (usize, Walked) {
     let i = run_of(s, i, one_space);
     let i = export_spaces(s, i).unwrap_or(i);
@@ -472,8 +475,8 @@ fn line_start(s: &[u8], i: usize) -> (usize, Walked) {
     }
 }
 
-/// `_SH_QUIET_LINES` at `i`: lines with nothing that can open a quote, continue
-/// or start a construct in sh, and comment lines, are skipped in bulk.
+/// Skip, from `i`, the lines sh reads without a state change: comment lines,
+/// and lines with nothing that can open a quote, continue a line or start a construct.
 fn sh_quiet_lines(s: &[u8], mut i: usize) -> usize {
     while let Some(lf) = find_byte(s, b'\n', i) {
         let line = &s[i..lf];
@@ -486,7 +489,7 @@ fn sh_quiet_lines(s: &[u8], mut i: usize) -> usize {
     i
 }
 
-/// `_SH_PLAIN_BRACE` (`\$\{[A-Za-z_][A-Za-z0-9_]*\}`) at `i`: its end.
+/// The end of `${NAME}` (`\$\{[A-Za-z_][A-Za-z0-9_]*\}`) at `i`.
 fn sh_plain_brace(data: &[u8], i: usize) -> Option<usize> {
     if !starts(data, i, b"${") || !byte_is(data, i + 2, is_key_start) {
         return None;
@@ -1251,7 +1254,7 @@ mod tests {
         needle.iter().all(|byte| rest.any(|c| c == byte))
     }
 
-    /// The contract every output keeps (tests/test_invariants.py).
+    /// The contract every output keeps: idempotent, a subsequence of the input.
     fn assert_contract(data: &[u8]) {
         let result = strip(data);
         assert_eq!(result.output == data, result.findings.is_empty(), "{data:?}");
@@ -1327,7 +1330,7 @@ mod tests {
 
     #[test]
     fn sh_nul_after_backslash_in_double_quotes() {
-        // The only line of strip.py the Python differential sweeps rarely reach.
+        // A path that generated inputs rarely reach.
         assert_eq!(strip(b"A=\"\\\x00\"\n# c\n").output, b"A=\n");
     }
 
@@ -1434,8 +1437,8 @@ mod tests {
         assert_eq!(walk_match(b"x\nexport y", 0, false), Some((9, Walked::Plain)));
         assert_eq!(walk_match(b"a= \"b", 0, false), None);
         assert_eq!(walk_match(b"a= \"b", 0, true), Some((4, Walked::SeparatorQuote)));
-        // A CRLF breaks the line at its LF, but `\r(?!\n)` sees the cut-off
-        // end, as Python's lookahead does.
+        // A CRLF breaks the line at its LF, but a CR at the end of the slice
+        // is a lone CR: the slice's end is the end of input.
         assert_eq!(walk_match(b"x\r\n", 0, false), Some((3, Walked::Plain)));
         assert_eq!(walk_match(&b"x\r\n"[..2], 0, false), Some((2, Walked::Plain)));
     }
