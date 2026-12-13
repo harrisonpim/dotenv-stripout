@@ -365,6 +365,7 @@ _SH_ENVIRONMENT = {b"PATH", b"PWD", b"OLDPWD", b"SHLVL", b"HOME", b"_"}
 
 def sh_pairs(shell: str, inputs: List[bytes]) -> List[Pairs]:
     """The variables `set -a; . ./file` sets, for each input, in one shell."""
+    inputs = [b""] + inputs  # what the shell defines by itself (bash 5.3: BASH_TRAPSIG)
     with tempfile.TemporaryDirectory() as scratch:
         os.mkdir(os.path.join(scratch, "bin"))  # an empty PATH
         for i, data in enumerate(inputs):
@@ -388,7 +389,8 @@ def sh_pairs(shell: str, inputs: List[bytes]) -> List[Pairs]:
             if separator and key not in _SH_ENVIRONMENT:
                 pairs.append((key, value))
         results.append(pairs)
-    return results
+    own = {key for key, _ in results[0]}
+    return [[(k, v) for k, v in pairs if k not in own] for pairs in results[1:]]
 
 
 @pytest.fixture(scope="module")
