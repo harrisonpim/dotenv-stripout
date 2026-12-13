@@ -24,11 +24,13 @@ DEPLOY_KEY=
 
 ## Install
 
-You need Python 3.8+ and git 2.34+. Install it as a tool, so that it has a permanent path:
+You need git 2.34+. Install it as a tool, so that it has a permanent path:
 
 ```sh
 uv tool install dotenv-stripout   # or: pipx install dotenv-stripout
 ```
+
+On Linux, macOS and Windows this installs a small native binary. On other platforms, pip installs the pure-Python version (Python 3.8+), which behaves the same.
 
 Then, in a repo:
 

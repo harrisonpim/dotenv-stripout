@@ -463,11 +463,13 @@ fn follows_shared(repo: &Repo) -> Result<bool, Error> {
 }
 
 fn default_scope(repo: Option<&Repo>, local_path: Option<&Path>) -> Result<&'static str, Error> {
-    let repo = match repo {
-        Some(repo) if follows_shared(repo)? => repo,
-        _ => return Ok("local"),
+    let follows = match repo {
+        Some(repo) => follows_shared(repo)?,
+        None => false,
     };
-    let _ = repo;
+    if !follows {
+        return Ok("local");
+    }
     emit_out(
         "note: this repository's committed .gitattributes has the current dotenv-stripout block, so install only defines the filter driver here (no block in .git/info/attributes; pass --local to write one anyway)",
     );
