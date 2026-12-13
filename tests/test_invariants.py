@@ -7,6 +7,7 @@ linear time.
 
 from __future__ import annotations
 
+import gc
 import time
 from typing import List, Tuple
 
@@ -270,11 +271,19 @@ ADVERSARIAL = {
 
 
 def _best_of(runs: int, func, *args) -> float:  # type: ignore[no-untyped-def]
+    """The fastest of `runs` calls. The cyclic garbage collector is off while
+    timing: its pauses measure the interpreter, not the code under test."""
     best = float("inf")
-    for _ in range(runs):
-        start = time.perf_counter()
-        func(*args)
-        best = min(best, time.perf_counter() - start)
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        for _ in range(runs):
+            start = time.perf_counter()
+            func(*args)
+            best = min(best, time.perf_counter() - start)
+    finally:
+        if enabled:
+            gc.enable()
     return best
 
 
@@ -318,7 +327,7 @@ def test_linear_scaling(name: str) -> None:
     # quadratic blowup fails every attempt.
     for _ in range(3):
         small = _best_of(3, strip, ADVERSARIAL[name](MB // 4))
-        large = _best_of(2, strip, ADVERSARIAL[name](MB))
+        large = _best_of(3, strip, ADVERSARIAL[name](MB))
         if large < 4 * small * 2 + 0.05:
             return
     raise AssertionError(
