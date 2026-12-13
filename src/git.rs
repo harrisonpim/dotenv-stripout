@@ -60,13 +60,10 @@ pub fn block_lines() -> Vec<String> {
     lines
 }
 
-/// Absolute paths. In a linked worktree `git_dir` is `.git/worktrees/<id>`, and
-/// common_dir is where config and info/attributes live.
+/// A work tree; `toplevel` is absolute.
 #[derive(Debug, Clone)]
 pub struct Repo {
     pub toplevel: PathBuf,
-    pub git_dir: PathBuf,
-    pub common_dir: PathBuf,
 }
 
 pub struct ConfigValue {
@@ -247,16 +244,10 @@ pub fn require_version() -> Result<Vec<u32>, Error> {
 /// inside .git). Fails when git refuses the repository.
 pub fn find_repo(cwd: Option<&Path>) -> Result<Option<Repo>, Error> {
     let at = At::maybe(cwd);
-    let args =
-        ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"];
-    let proc = try_run(&args, at, None)?;
+    let proc = try_run(&["rev-parse", "--show-toplevel"], at, None)?;
     if proc.status.success() {
-        let lines: Vec<&[u8]> = split_lines(&proc.stdout);
-        if lines.len() < 3 {
-            return Ok(None);
-        }
-        let path = |i: usize| normpath(&os_path(lines[i]));
-        return Ok(Some(Repo { toplevel: path(0), git_dir: path(1), common_dir: path(2) }));
+        let toplevel = split_lines(&proc.stdout).first().copied().filter(|t| !t.is_empty());
+        return Ok(toplevel.map(|t| Repo { toplevel: normpath(&os_path(t)) }));
     }
     if try_run(&["rev-parse", "--git-dir"], at, None)?.status.success() {
         return Ok(None); // a repository, but no work tree here
