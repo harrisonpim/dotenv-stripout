@@ -323,7 +323,7 @@ jobs:
             if npm view "$name@$VERSION" version >/dev/null 2>&1; then
               echo "$name@$VERSION is already published"
             else
-              npm publish "$1" --access public
+              npm publish "./$1" --access public # ./ or npm reads a/b as a GitHub repo
             fi
           }
           for dir in packages/*/; do
