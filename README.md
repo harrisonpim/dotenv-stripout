@@ -73,7 +73,7 @@ A filter only runs on machines where it is installed. For a team:
      check:
        runs-on: ubuntu-latest
        steps:
-         - uses: actions/checkout@v5
+         - uses: actions/checkout@v7
            with:
              fetch-depth: 0
              persist-credentials: false
