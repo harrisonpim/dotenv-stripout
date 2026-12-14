@@ -24,13 +24,16 @@ DEPLOY_KEY=
 
 ## Install
 
-You need git 2.34+. Install it as a tool, so that it has a permanent path:
+You need git 2.34+. It's one small native binary, installed whichever way suits the project:
 
 ```sh
-uv tool install dotenv-stripout   # or: pipx install dotenv-stripout
+uv tool install dotenv-stripout              # or: pipx install dotenv-stripout
+brew install harrisonpim/tap/dotenv-stripout
+npm install --save-dev dotenv-stripout       # or pnpm, yarn, bun; then run it with npx
+cargo install dotenv-stripout
 ```
 
-This installs a small native binary, with no Python code or dependencies. Wheels cover Linux, macOS and Windows on x86-64 and arm64; elsewhere pip builds it from source, which needs [Rust](https://rustup.rs/). With Rust you can also `cargo install dotenv-stripout`.
+Or download a binary for Linux, macOS or Windows (x86-64 or arm64) from the [releases](https://github.com/harrisonpim/dotenv-stripout/releases), each with a checksum and a build attestation. Elsewhere, pip builds it from source, which needs [Rust](https://rustup.rs/).
 
 Then, in a repo:
 
@@ -52,14 +55,32 @@ A filter only runs on machines where it is installed. For a team:
    ```yaml
    # .pre-commit-config.yaml
    repos:
-     - repo: https://github.com/harrisonpim/dotenv-stripout
-       rev: 0.9.0
+     - repo: https://github.com/harrisonpim/dotenv-stripout-pre-commit
+       rev: 0.10.0
        hooks:
          - id: dotenv-stripout
    ```
 
    With husky, lefthook or a plain git hook, run `dotenv-stripout check --staged`. In a package.json `prepare` script, `dotenv-stripout install --if-repo` does nothing outside a git repo.
-3. Check in CI. `uvx dotenv-stripout check --range origin/main..HEAD` checks every commit a branch adds, and `--format github` turns the findings into annotations on a pull request.
+3. Check in CI. On GitHub, the action checks every commit a push or pull request brings in, and annotates the findings on the pull request:
+
+   ```yaml
+   # .github/workflows/dotenv-stripout.yml
+   on: [push, pull_request]
+   permissions:
+     contents: read
+   jobs:
+     check:
+       runs-on: ubuntu-latest
+       steps:
+         - uses: actions/checkout@v5
+           with:
+             fetch-depth: 0
+             persist-credentials: false
+         - uses: harrisonpim/dotenv-stripout@0.10.0
+   ```
+
+   It downloads the release binary and verifies its checksum and build attestation. Elsewhere, `dotenv-stripout check --range origin/main..HEAD` checks every commit a branch adds.
 
 `check` prints one line per problem, such as `.env:2: DATABASE_URL has a value`, and never prints the value.
 
