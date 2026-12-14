@@ -107,7 +107,7 @@ pub fn which(name: &str) -> Option<PathBuf> {
 /// path of the executable on PATH (else this one).
 pub fn choose_command(command: Option<&str>, portable: bool) -> Result<String, Error> {
     if let Some(command) = command {
-        // Python's str.strip also strips the separators \x1c to \x1f.
+        // Blank also covers the separators \x1c to \x1f.
         if command
             .trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
             .is_empty()

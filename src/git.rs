@@ -171,7 +171,7 @@ pub fn describe_failure<S: AsRef<OsStr>>(args: &[S], output: &Output) -> String 
     format!("{command} failed with exit code {}", exit_code(output))
 }
 
-/// The exit code, or minus the signal that killed it (as Python reports it).
+/// The exit code, or minus the signal that killed it.
 pub fn exit_code(output: &Output) -> i32 {
     #[cfg(unix)]
     {
@@ -263,7 +263,7 @@ pub fn require_repo() -> Result<Repo, Error> {
     find_repo(None)?.ok_or_else(|| Error::env("not inside a git work tree"))
 }
 
-/// Lines as Python's splitlines() would give them for git's output.
+/// git's output as lines, without their terminators.
 fn split_lines(data: &[u8]) -> Vec<&[u8]> {
     let mut lines: Vec<&[u8]> = data.split(|&b| b == b'\n').collect();
     if lines.last() == Some(&&b""[..]) {
@@ -285,7 +285,7 @@ pub struct Outside {
 
 impl Outside {
     pub fn new() -> Result<Outside, Error> {
-        // Like Python's tempfile, fall back to other places if TMPDIR is unusable.
+        // Fall back to other places if TMPDIR is unusable.
         let mut first_error = None;
         let mut made = None;
         for dir in temp_candidates() {
@@ -628,7 +628,7 @@ pub fn path_bytes(path: &Path) -> Vec<u8> {
     }
 }
 
-/// Lexically normalise a path, as Python's os.path.normpath does.
+/// Lexically normalise a path: drop `.`, fold `dir/..`, and collapse separators.
 pub fn normpath(path: &Path) -> PathBuf {
     let mut parts: Vec<Component> = Vec::new();
     for component in path.components() {

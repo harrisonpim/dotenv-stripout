@@ -17,7 +17,7 @@ pub struct Diagnosis {
     pub problems: Vec<String>,
 }
 
-/// Split words as Python's shlex.split does (POSIX mode, no comments).
+/// Split words as a POSIX shell would (quotes and backslashes; no comments).
 pub fn shlex_split(text: &str) -> Option<Vec<String>> {
     let mut words = Vec::new();
     let mut word = String::new();
@@ -313,7 +313,7 @@ fn env_path(name: &str) -> Option<PathBuf> {
 
 fn is_versioned_cache(part: &str) -> bool {
     let rest = part.strip_prefix("archive-v").or_else(|| part.strip_prefix("builds-v"));
-    // Python's `$` also matches before a final newline.
+    // A trailing newline is allowed.
     let rest = rest.map(|r| r.strip_suffix('\n').unwrap_or(r));
     matches!(rest, Some(digits) if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()))
 }
@@ -432,7 +432,6 @@ mod tests {
     use super::*;
     use crate::git::testing::in_sandbox;
     use crate::install::sq_quote;
-    use std::fs;
 
     #[test]
     fn finds_the_program_a_command_runs() {
@@ -515,6 +514,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn judges_a_symlink_where_it_is() {
+        use std::fs;
         in_sandbox("status::tests::judges_a_symlink_where_it_is", |sandbox| {
             let (temp, stable) = (sandbox.root.join("temp"), sandbox.root.join("stable"));
             fs::create_dir_all(temp.join("bin")).unwrap();

@@ -168,7 +168,7 @@ pub enum Command {
     Status { global: bool },
 }
 
-/// A usage error, printed as argparse prints one; exit 2.
+/// A usage error: the usage line, then `PROG: error: MESSAGE`; exit 2.
 pub struct Usage {
     usage: &'static str,
     prog: String,

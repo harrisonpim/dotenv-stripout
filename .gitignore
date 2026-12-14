@@ -1,29 +1,11 @@
-# Python
-__pycache__/
-*.py[cod]
-*.egg-info/
-build/
+# Rust
+/target/
+
+# Python packaging (maturin)
 dist/
-
-# Environments
 .venv/
-venv/
-
-# Tool caches
-.pytest_cache/
-.hypothesis/
-.ruff_cache/
-.mypy_cache/
-.coverage
-htmlcov/
-
-# Node (tests/differential)
-node_modules/
 
 # Editors and OS
 .idea/
 .vscode/
 .DS_Store
-
-# Rust
-/target/

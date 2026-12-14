@@ -216,7 +216,7 @@ pub fn committed(
     Ok((scan(cwd, &entries, &attributes)?, attributes))
 }
 
-/// Decode UTF-8, writing each invalid byte as `\xNN` (Python's backslashreplace).
+/// Decode UTF-8, writing each invalid byte as `\xNN`.
 fn decode_backslashreplace(data: &[u8]) -> String {
     let mut text = String::new();
     let mut rest = data;
@@ -246,7 +246,7 @@ pub fn display_path(path: &[u8]) -> String {
     if !text.chars().any(special) {
         return text;
     }
-    // Python's unicode_escape, then escaped double quotes.
+    // Control characters as escapes (`\t`, `\xNN`), and `\` and `"` escaped.
     let mut escaped = String::from("\"");
     for c in text.chars() {
         let code = c as u32;

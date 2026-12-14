@@ -147,7 +147,7 @@ fn realpath_within(path: &Path, depth: u32) -> PathBuf {
 }
 
 fn simplify_verbatim(path: PathBuf) -> PathBuf {
-    // canonicalize gives \\?\C:\... on Windows; Python's realpath does not.
+    // canonicalize gives \\?\C:\... on Windows; show the plain C:\... form.
     let text = path.to_string_lossy();
     match text.strip_prefix(r"\\?\") {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
