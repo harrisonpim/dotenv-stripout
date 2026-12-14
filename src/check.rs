@@ -1,5 +1,8 @@
 //! `dotenv-stripout check`: fail if a staged or committed .env file holds
 //! values. Messages name keys and line numbers, never values.
+//!
+//! It checks the index, the tree of one commit, or every blob that the commits
+//! in a range added or changed.
 
 use std::collections::HashMap;
 use std::env;
@@ -29,15 +32,40 @@ pub struct Entry {
     pub skip_worktree: bool,
 }
 
-/// `messages` and `warnings` are ":line: text" (or ": text") to follow the
-/// path; `kinds` says what the messages report. `unfilterable` blobs are ones
-/// the filter itself refuses: missing or over 64 MiB.
+/// What `check` reads.
+pub enum Target {
+    Staged,
+    Rev(String),
+    /// Every blob the commits in a range (`A..B`, as git log takes it) added
+    /// or changed.
+    Range(String),
+}
+
+/// How `check` prints what it finds.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Format {
+    /// `PATH:LINE: TEXT`
+    Text,
+    /// GitHub Actions workflow commands, which annotate the files.
+    Github,
+}
+
+/// One thing to report about a file, at a line or about the whole file.
+pub struct Message {
+    pub line: Option<usize>,
+    pub text: String,
+}
+
+/// `kinds` says what the messages report. `unfilterable` blobs are ones the
+/// filter itself refuses: missing or over 64 MiB. `commit` is the abbreviated
+/// commit that added the blob, when checking a range.
 pub struct Failure {
     pub entry: Entry,
-    pub messages: Vec<String>,
-    pub warnings: Vec<String>,
+    pub messages: Vec<Message>,
+    pub warnings: Vec<Message>,
     pub kinds: Vec<Kind>,
     pub unfilterable: bool,
+    pub commit: Option<String>,
 }
 
 pub type Attributes = HashMap<Vec<u8>, String>;
@@ -115,7 +143,7 @@ pub fn is_candidate(entry: &Entry, attribute: Option<&str>) -> bool {
     }
 }
 
-pub fn finding_message(finding: &Finding) -> String {
+pub fn finding_message(finding: &Finding) -> Message {
     let key = finding.key.as_deref().unwrap_or("value");
     let text = match finding.kind {
         Kind::Value => format!("{key} has a value"),
@@ -124,40 +152,40 @@ pub fn finding_message(finding: &Finding) -> String {
         Kind::DroppedLine => "unrecognised line".to_string(),
         Kind::PrivateKeyBlock => "contains a private key block".to_string(),
     };
-    format!(":{}: {text}", finding.line)
+    Message { line: Some(finding.line), text }
 }
 
 fn failure(
     entry: &Entry,
-    messages: Vec<String>,
-    warnings: Vec<String>,
+    messages: Vec<Message>,
+    warnings: Vec<Message>,
     kinds: Vec<Kind>,
 ) -> Failure {
-    Failure { entry: entry.clone(), messages, warnings, kinds, unfilterable: false }
+    Failure { entry: entry.clone(), messages, warnings, kinds, unfilterable: false, commit: None }
 }
 
-fn unfilterable(entry: &Entry, message: &str) -> Failure {
-    Failure { unfilterable: true, ..failure(entry, vec![message.to_string()], vec![], vec![]) }
+fn unfilterable(entry: &Entry, text: &str) -> Failure {
+    let message = Message { line: None, text: text.to_string() };
+    Failure { unfilterable: true, ..failure(entry, vec![message], vec![], vec![]) }
 }
 
 /// The failure for one candidate, or None if its blob is already stripped.
 pub fn examine(entry: &Entry, blob: Option<&[u8]>) -> Option<Failure> {
     let blob = match blob {
         None => {
-            return Some(unfilterable(entry, ": could not read the blob (missing object)"));
+            return Some(unfilterable(entry, "could not read the blob (missing object)"));
         }
         Some(blob) => blob,
     };
     if blob.len() > MAX_BLOB {
-        let message = ": larger than 64 MiB; the filter refuses to commit it";
-        return Some(unfilterable(entry, message));
+        return Some(unfilterable(entry, "larger than 64 MiB; the filter refuses to commit it"));
     }
     let result = strip(blob);
-    let warnings: Vec<String> = result
+    let warnings: Vec<Message> = result
         .notices
         .iter()
         .filter(|n| !REPEATED_NOTICES.contains(&n.code))
-        .map(|n| format!(":{}: warning: {}", n.line, n.message))
+        .map(|n| Message { line: Some(n.line), text: n.message.clone() })
         .collect();
     if result.output != blob {
         let messages = result.findings.iter().map(finding_message).collect();
@@ -214,6 +242,151 @@ pub fn committed(
     };
     let attributes = git::check_attr(&paths, At::dir(cwd), &extra)?;
     Ok((scan(cwd, &entries, &attributes)?, attributes))
+}
+
+/// A blob that a commit added or changed, at its path.
+struct Change {
+    commit: String,
+    entry: Entry,
+}
+
+/// The regular files each commit in `range` added or changed, oldest first, and
+/// whether any commit changed a `.gitattributes` file. A merge counts what it
+/// changed from its first parent.
+fn list_changes(cwd: &Path, range: &str) -> Result<(Vec<Change>, bool), Error> {
+    let args = [
+        "log",
+        "--reverse",
+        "--root",
+        "--diff-merges=first-parent",
+        "--raw",
+        "-z",
+        "--diff-filter=AMTD",
+        "--no-renames",
+        "--no-relative",
+        "--no-abbrev",
+        "--no-color",
+        "--no-show-signature",
+        "--format=%x00%H",
+        "--end-of-options",
+        range,
+        "--",
+    ];
+    let proc = git::run(&args, At::dir(cwd), None)?;
+    // Commit IDs, each followed by `:MODE MODE SHA SHA STATUS` and path pairs.
+    let mut changes = Vec::new();
+    let mut attributes_changed = false;
+    let mut commit = String::new();
+    let mut tokens = proc.stdout.split(|&b| b == 0);
+    while let Some(token) = tokens.next() {
+        let token = token.strip_prefix(b"\n").unwrap_or(token);
+        let Some(header) = token.strip_prefix(b":") else {
+            if !token.is_empty() {
+                commit = git::decode(token);
+            }
+            continue;
+        };
+        let path = tokens.next().unwrap_or_default();
+        attributes_changed |= git::basename(path) == ".gitattributes";
+        if let [_, mode, _, sha, _] = words(header)[..] {
+            let entry = Entry {
+                path: path.to_vec(),
+                mode: git::decode(mode),
+                sha: git::decode(sha),
+                stage: 0,
+                skip_worktree: false,
+            };
+            // A deleted file's new mode is 000000, which is not regular.
+            if is_regular(&entry) {
+                changes.push(Change { commit: commit.clone(), entry });
+            }
+        }
+    }
+    Ok((changes, attributes_changed))
+}
+
+/// Each change's filter attribute: from its own commit's tree on git >= 2.40,
+/// else from the work tree, as for `committed`. When no commit in the range
+/// changed a `.gitattributes` file, the newest commit's tree stands for all.
+fn change_attributes(
+    cwd: &Path,
+    changes: &[Change],
+    attributes_changed: bool,
+) -> Result<Vec<Option<String>>, Error> {
+    let paths = |changes: &[Change]| git::unique(changes.iter().map(|c| c.entry.path.clone()));
+    let all_at = |source: &[String]| -> Result<Vec<Option<String>>, Error> {
+        let attributes = git::check_attr(&paths(changes), At::dir(cwd), source)?;
+        Ok(changes.iter().map(|c| attributes.get(&c.entry.path).cloned()).collect())
+    };
+    if !git::at_least(&git::version()?, &[2, 40]) {
+        return all_at(&[]);
+    }
+    if !attributes_changed {
+        return match changes.last() {
+            Some(newest) => all_at(&[format!("--source={}", newest.commit)]),
+            None => Ok(Vec::new()),
+        };
+    }
+    let mut found = Vec::with_capacity(changes.len());
+    let mut rest = changes;
+    while let Some(first) = rest.first() {
+        let (group, after) =
+            rest.split_at(rest.iter().take_while(|c| c.commit == first.commit).count());
+        let source = vec![format!("--source={}", first.commit)];
+        let attributes = git::check_attr(&paths(group), At::dir(cwd), &source)?;
+        found.extend(group.iter().map(|c| attributes.get(&c.entry.path).cloned()));
+        rest = after;
+    }
+    Ok(found)
+}
+
+/// Check every candidate blob the commits in `range` added or changed, each
+/// blob once, at the first commit that added it. Attributes for `extra_paths`
+/// come from the work tree.
+pub fn ranged(
+    cwd: &Path,
+    range: &str,
+    extra_paths: &[&[u8]],
+) -> Result<(Vec<Failure>, Attributes), Error> {
+    let (changes, attributes_changed) = list_changes(cwd, range)?;
+    let attributes = change_attributes(cwd, &changes, attributes_changed)?;
+    let mut seen = std::collections::HashSet::new();
+    let candidates: Vec<&Change> = changes
+        .iter()
+        .zip(&attributes)
+        .filter(|(c, attribute)| is_candidate(&c.entry, attribute.as_deref()))
+        .map(|(c, _)| c)
+        .filter(|c| seen.insert(&c.entry.sha))
+        .collect();
+    let shas: Vec<String> = candidates.iter().map(|c| c.entry.sha.clone()).collect();
+    let blobs = git::read_blobs(&shas, cwd)?;
+    let mut failures: Vec<(&Change, Failure)> = candidates
+        .into_iter()
+        .filter_map(|c| {
+            let blob = blobs.get(&c.entry.sha).and_then(|b| b.as_deref());
+            examine(&c.entry, blob).map(|failure| (c, failure))
+        })
+        .collect();
+    let commits = git::unique(failures.iter().map(|(c, _)| c.commit.clone()));
+    let short = abbreviate(cwd, &commits)?;
+    for (change, failure) in &mut failures {
+        failure.commit = short.get(&change.commit).cloned();
+    }
+    let extra: Vec<Vec<u8>> = extra_paths.iter().map(|p| p.to_vec()).collect();
+    let extra_attributes = git::check_attr(&extra, At::dir(cwd), &[])?;
+    Ok((failures.into_iter().map(|(_, f)| f).collect(), extra_attributes))
+}
+
+/// Abbreviated commit IDs, as git shows them.
+fn abbreviate(cwd: &Path, commits: &[String]) -> Result<HashMap<String, String>, Error> {
+    if commits.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut args = vec!["rev-parse".to_string(), "--short".to_string()];
+    args.extend_from_slice(commits);
+    let proc = git::run(&args, At::dir(cwd), None)?;
+    let short = git::decode(&proc.stdout);
+    Ok(commits.iter().cloned().zip(short.lines().map(str::to_string)).collect())
 }
 
 /// Decode UTF-8, writing each invalid byte as `\xNN`.
@@ -336,18 +509,22 @@ fn letter_case_only(cwd: &Path, paths: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, Error
     Ok(variants)
 }
 
-/// (cwd, failures, attributes) for `rev`, or for the index if None.
+/// (cwd, failures, attributes) for `target`.
 fn find_failures(
-    rev: Option<&str>,
+    target: &Target,
     extra: &[&[u8]],
 ) -> Result<(PathBuf, Vec<Failure>, Attributes), Error> {
     let repo = git::find_repo(None)?;
-    if let Some(rev) = rev {
+    if let Target::Rev(rev) | Target::Range(rev) = target {
+        // A bare repository has no work tree, so run from where we are.
         let cwd = match repo {
             Some(repo) => repo.toplevel,
             None => env::current_dir().map_err(|e| Error::env(git::strerror(&e)))?,
         };
-        let (failures, attributes) = committed(&cwd, rev, extra)?;
+        let (failures, attributes) = match target {
+            Target::Range(range) => ranged(&cwd, range, extra)?,
+            _ => committed(&cwd, rev, extra)?,
+        };
         return Ok((cwd, failures, attributes));
     }
     let repo = repo.ok_or_else(|| Error::env("not inside a git work tree"))?;
@@ -356,16 +533,56 @@ fn find_failures(
     Ok((repo.toplevel, failures, attributes))
 }
 
+/// `name:line: text`, or `name: text` for the whole file.
+fn text_line(name: &str, message: &Message, prefix: &str) -> String {
+    match message.line {
+        Some(line) => format!("{name}:{line}: {prefix}{}", message.text),
+        None => format!("{name}: {prefix}{}", message.text),
+    }
+}
+
+/// A GitHub Actions workflow command that annotates `path`.
+fn annotation(level: &str, path: &str, message: &Message, commit: Option<&str>) -> String {
+    let mut properties = vec![format!("file={}", escape_property(path))];
+    if let Some(line) = message.line {
+        properties.push(format!("line={line}"));
+    }
+    if let Some(commit) = commit {
+        properties.push(format!("title={}", escape_property(&format!("in commit {commit}"))));
+    }
+    format!("::{level} {}::{}", properties.join(","), escape_data(&message.text))
+}
+
+fn escape_data(text: &str) -> String {
+    text.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A")
+}
+
+fn escape_property(text: &str) -> String {
+    escape_data(text).replace(':', "%3A").replace(',', "%2C")
+}
+
 /// Print each failure; return the paths that failed.
-fn report(failures: &[Failure]) -> Vec<Vec<u8>> {
+fn report(failures: &[Failure], format: Format) -> Vec<Vec<u8>> {
     let mut failed = Vec::new();
     for failure in failures {
-        let name = display_path(&failure.entry.path);
-        for message in &failure.messages {
-            emit_out(&format!("{name}{message}"));
-        }
-        for warning in &failure.warnings {
-            emit_err(&format!("{name}{warning}"));
+        let commit = failure.commit.as_deref();
+        if format == Format::Github {
+            let path = git::decode(&failure.entry.path);
+            for message in &failure.messages {
+                emit_out(&annotation("error", &path, message, commit));
+            }
+            for warning in &failure.warnings {
+                emit_out(&annotation("warning", &path, warning, commit));
+            }
+        } else {
+            let path = display_path(&failure.entry.path);
+            let name = commit.map_or(path.clone(), |commit| format!("{commit}:{path}"));
+            for message in &failure.messages {
+                emit_out(&text_line(&name, message, ""));
+            }
+            for warning in &failure.warnings {
+                emit_err(&text_line(&name, warning, "warning: "));
+            }
         }
         if !failure.messages.is_empty() {
             failed.push(failure.entry.path.clone());
@@ -399,11 +616,11 @@ fn advise_restaging(cwd: &Path, failed: &[Vec<u8>], attributes: &Attributes) -> 
     Ok(())
 }
 
-pub fn run_check(rev: Option<&str>, require_filter: bool) -> Result<ExitCode, Error> {
+pub fn run_check(target: &Target, format: Format, require_filter: bool) -> Result<ExitCode, Error> {
     git::require_version()?;
     let extra: &[&[u8]] = if require_filter { PROBE_PATHS } else { &[] };
-    let (cwd, failures, attributes) = find_failures(rev, extra)?;
-    let failed = report(&failures);
+    let (cwd, failures, attributes) = find_failures(target, extra)?;
+    let failed = report(&failures, format);
 
     let mut problems = Vec::new();
     if require_filter {
@@ -417,8 +634,8 @@ pub fn run_check(rev: Option<&str>, require_filter: bool) -> Result<ExitCode, Er
         let noun = if failed.len() == 1 { "file holds" } else { "files hold" };
         let holding: Vec<&Failure> = failures.iter().filter(|f| !f.messages.is_empty()).collect();
         let held = summary(&holding);
-        match rev {
-            None => {
+        match target {
+            Target::Staged => {
                 let what = match held {
                     Held::Values => "values (shown by key and line only).",
                     Held::Unrecognised => {
@@ -429,7 +646,7 @@ pub fn run_check(rev: Option<&str>, require_filter: bool) -> Result<ExitCode, Er
                 emit_err(&format!("dotenv-stripout: {} staged {noun} {what}", failed.len()));
                 advise_restaging(&cwd, &failed, &attributes)?;
             }
-            Some(rev) => {
+            Target::Rev(rev) | Target::Range(rev) => {
                 let what = match held {
                     Held::Values => format!("values in {rev}. Those values are in git history: rotate them."),
                     Held::Unrecognised => format!(
@@ -461,6 +678,15 @@ mod tests {
         for (path, shown) in cases {
             assert_eq!(display_path(path), *shown);
         }
+    }
+
+    #[test]
+    fn escapes_github_annotations() {
+        let message = Message { line: None, text: "50% of\r\nit".to_string() };
+        assert_eq!(
+            annotation("warning", "a:b,c.env", &message, Some("abc1234")),
+            "::warning file=a%3Ab%2Cc.env,title=in commit abc1234::50%25 of%0D%0Ait"
+        );
     }
 
     #[test]

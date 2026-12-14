@@ -1000,6 +1000,102 @@ fn check_rev() {
     sandbox.cli(&repo, &["check", "--rev", "no-such-rev"]).run().assert_exit(3);
 }
 
+/// Commit what is staged, and return the commit's abbreviated ID.
+fn commit_staged(sandbox: &Sandbox, repo: &Path, message: &str) -> String {
+    sandbox.git(repo, &["commit", "-q", "-m", message]).ok();
+    sandbox.out(repo, &["rev-parse", "--short", "HEAD"])
+}
+
+#[test]
+fn check_range() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.init_repo("repo");
+    stage_raw(&sandbox, &repo, ".env", DOTENV);
+    let leak = commit_staged(&sandbox, &repo, "leak");
+    stage_raw(&sandbox, &repo, ".env", STRIPPED);
+    commit_staged(&sandbox, &repo, "fix");
+    stage_raw(&sandbox, &repo, "README", "hi\n");
+    commit_staged(&sandbox, &repo, "other");
+
+    // the root commit is in range, though the value is gone from HEAD
+    let proc = sandbox.cli(&repo, &["check", "--range", "HEAD"]).run();
+    no_secret(&proc);
+    proc.assert_exit(1);
+    assert_eq!(proc.out().matches("TOKEN has a value").count(), 1);
+    assert_has(&proc.out(), &format!("{leak}:.env:2: TOKEN has a value"));
+    assert_has(&proc.err(), "1 file holds values in HEAD");
+    assert_has(&proc.err(), "rotate");
+
+    sandbox.cli(&repo, &["check", "--range", "HEAD~2..HEAD"]).ok();
+    let empty = sandbox.cli(&repo, &["check", "--range", "HEAD..HEAD"]).ok();
+    assert_eq!((empty.stdout, empty.stderr), (vec![], vec![]));
+    sandbox.cli(&repo, &["check", "--range", "no-such..HEAD"]).run().assert_exit(3);
+    sandbox.cli(&repo, &["check", "--range=--all"]).run().assert_exit(3);
+}
+
+#[test]
+fn check_range_reports_a_merged_blob_once() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.init_repo("repo");
+    stage_raw(&sandbox, &repo, ".env", STRIPPED);
+    commit_staged(&sandbox, &repo, "base");
+    sandbox.git(&repo, &["checkout", "-q", "-b", "side"]).ok();
+    stage_raw(&sandbox, &repo, "side.env", DOTENV);
+    let leak = commit_staged(&sandbox, &repo, "leak on a branch");
+    sandbox.git(&repo, &["checkout", "-q", "main"]).ok();
+    stage_raw(&sandbox, &repo, "README", "hi\n");
+    commit_staged(&sandbox, &repo, "main moves on");
+    sandbox.git(&repo, &["merge", "-q", "--no-ff", "-m", "merge", "side"]).ok();
+    let merge = sandbox.out(&repo, &["rev-parse", "--short", "HEAD"]);
+
+    let proc = sandbox.cli(&repo, &["check", "--range", "HEAD^1..HEAD"]).run();
+    proc.assert_exit(1);
+    assert_eq!(proc.out().matches("TOKEN has a value").count(), 1, "{}", proc.out());
+    assert_has(&proc.out(), &format!("{leak}:side.env:2: TOKEN has a value"));
+    // without the branch's commits, the merge is what brings the blob
+    let proc = sandbox.cli(&repo, &["check", "--range", "HEAD^2..HEAD"]).run();
+    proc.assert_exit(1);
+    assert_has(&proc.out(), &format!("{merge}:side.env:2: TOKEN has a value"));
+}
+
+#[test]
+fn check_range_judges_each_commit_by_its_own_attributes() {
+    let sandbox = Sandbox::new();
+    let version = sandbox.out(&sandbox.root, &["--version"]);
+    let repo = sandbox.init_repo("repo");
+    stage_raw(&sandbox, &repo, ".gitattributes", ".env -filter\n");
+    stage_raw(&sandbox, &repo, ".env", DOTENV);
+    commit_staged(&sandbox, &repo, "exempt");
+    write(&repo.join(".gitattributes"), "");
+    sandbox.commit(&repo, &[".gitattributes"]);
+    let proc = sandbox.cli(&repo, &["check", "--range", "HEAD"]).run();
+    // git before 2.40 can only read attributes from the work tree
+    let old = version.split_whitespace().nth(2).is_some_and(|v| v.as_bytes() < b"2.40".as_slice());
+    if old {
+        proc.assert_exit(1);
+    } else {
+        proc.assert_exit(0);
+    }
+}
+
+#[test]
+fn check_formats_github_annotations() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.init_repo("repo");
+    stage_raw(&sandbox, &repo, "dir/a,b.env", DOTENV);
+    let leak = commit_staged(&sandbox, &repo, "leak");
+
+    let proc = sandbox.cli(&repo, &["check", "--rev", "HEAD", "--format", "github"]).run();
+    no_secret(&proc);
+    proc.assert_exit(1);
+    assert_has(&proc.out(), "::error file=dir/a%2Cb.env,line=2::TOKEN has a value\n");
+    assert_has(&proc.err(), "rotate");
+
+    let proc = sandbox.cli(&repo, &["check", "--range", "HEAD", "--format=github"]).run();
+    let title = format!("title=in commit {leak}::TOKEN has a value");
+    assert_has(&proc.out(), &format!("::error file=dir/a%2Cb.env,line=2,{title}"));
+}
+
 #[test]
 fn check_honours_git_index_file() {
     let sandbox = Sandbox::new();
