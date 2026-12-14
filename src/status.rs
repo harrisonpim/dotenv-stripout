@@ -291,11 +291,17 @@ fn normcase(path: &Path) -> String {
     }
 }
 
+/// Is `path` inside `root`? Directories are resolved (macOS's `/var` is a link
+/// to `/private/var`), but not a final symlink: the path is judged as written.
 fn under(path: &Path, root: Option<&Path>) -> bool {
     let Some(root) = root.filter(|r| !r.as_os_str().is_empty()) else {
         return false;
     };
-    let path = normcase(&realpath(path));
+    let path = match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) => realpath(dir).join(name),
+        _ => realpath(path),
+    };
+    let path = normcase(&path);
     let root = normcase(&realpath(root));
     let separator = std::path::MAIN_SEPARATOR;
     path == root || path.starts_with(&format!("{}{separator}", root.trim_end_matches(separator)))
@@ -426,6 +432,7 @@ mod tests {
     use super::*;
     use crate::git::testing::in_sandbox;
     use crate::install::sq_quote;
+    use std::fs;
 
     #[test]
     fn finds_the_program_a_command_runs() {
@@ -502,6 +509,21 @@ mod tests {
             assert_eq!(temporary_location(temp), None);
             env::set_var("TMPDIR", "/dotenv-stripout-temp");
             assert_eq!(temporary_location(temp), Some("a temporary directory"));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn judges_a_symlink_where_it_is() {
+        in_sandbox("status::tests::judges_a_symlink_where_it_is", |sandbox| {
+            let (temp, stable) = (sandbox.root.join("temp"), sandbox.root.join("stable"));
+            fs::create_dir_all(temp.join("bin")).unwrap();
+            fs::create_dir(&stable).unwrap();
+            fs::write(stable.join("d"), "").unwrap();
+            std::os::unix::fs::symlink(stable.join("d"), temp.join("bin/d")).unwrap();
+            env::set_var("TMPDIR", &temp);
+            let found = temporary_location(&temp.join("bin/d"));
+            assert_eq!(found, Some("a temporary directory"));
         });
     }
 }
