@@ -52,7 +52,7 @@ else
     echo "::error::$archive does not match its SHA256SUMS entry"
     exit 1
   fi
-  gh attestation verify "$archive" --repo "$repo"
+  gh attestation verify "$archive" --repo "$repo" --signer-workflow "$repo/.github/workflows/publish.yml"
 
   if [ -n "$exe" ]; then
     unzip -q "$archive" "dotenv-stripout$exe" -d "$dir"
