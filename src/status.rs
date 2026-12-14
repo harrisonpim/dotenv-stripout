@@ -424,12 +424,14 @@ pub fn status(global_scope: bool) -> Result<ExitCode, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::testing::in_sandbox;
     use crate::install::sq_quote;
 
     #[test]
     fn finds_the_program_a_command_runs() {
         let cases = [
             ("/usr/local/bin/dotenv-stripout", Some("/usr/local/bin/dotenv-stripout")),
+            ("dotenv-stripout", Some("dotenv-stripout")),
             ("'/Users/John Doe/bin/dotenv-stripout'", Some("/Users/John Doe/bin/dotenv-stripout")),
             ("\"/usr/bin/python3\" -I -m dotenv_stripout clean", Some("/usr/bin/python3")),
             ("FOO=1 dotenv-stripout clean", Some("dotenv-stripout")),
@@ -446,11 +448,21 @@ mod tests {
     fn spots_temporary_locations() {
         let temporary = [
             ("/home/me/.cache/uv/archive-v0/abc123/bin/dotenv-stripout", "uv"),
+            ("/home/me/.cache/uv/builds-v0/.tmpXYZ/bin/dotenv-stripout", "uv"),
             ("C:\\Users\\me\\AppData\\Local\\uv\\cache\\archive-v0\\x\\Scripts\\d.exe", "uv"),
             ("/home/me/.npm/_npx/1a2b/node_modules/.bin/dotenv-stripout", "npx"),
+            (
+                "C:\\Users\\me\\AppData\\Local\\npm-cache\\_npx\\1a\\node_modules\\.bin\\d.cmd",
+                "npx",
+            ),
             ("/home/me/.local/pipx/.cache/0123abcd/bin/dotenv-stripout", "pipx"),
+            ("/home/me/.cache/pipx/0123abcd/bin/dotenv-stripout", "pipx"),
             ("/Users/me/Library/Caches/pipx/0123abcd/bin/dotenv-stripout", "pipx"),
+            ("C:\\Users\\me\\AppData\\Local\\pipx\\pipx\\.cache\\0a1b\\Scripts\\d.exe", "pipx"),
             ("/home/me/.local/share/mise/shims/dotenv-stripout", "mise"),
+            ("/home/me/.local/share/mise/installs/python/3.12.1/bin/dotenv-stripout", "mise"),
+            ("C:\\Users\\me\\AppData\\Local\\mise\\shims\\d.exe", "mise"),
+            ("/home/me/.asdf/shims/dotenv-stripout", "asdf"),
             ("/home/me/.asdf/installs/python/3.12.1/bin/dotenv-stripout", "asdf"),
             ("/home/me/.pyenv/shims/dotenv-stripout", "pyenv"),
             ("/nix/store/abc-dotenv-stripout-0.2.0/bin/dotenv-stripout", "Nix"),
@@ -462,11 +474,34 @@ mod tests {
         }
         for path in [
             "/usr/local/bin/dotenv-stripout",
+            "/opt/homebrew/bin/dotenv-stripout",
+            "/home/me/.local/bin/dotenv-stripout",
             "/home/me/.local/share/uv/tools/dotenv-stripout/bin/dotenv-stripout",
             "/home/me/.local/share/pipx/venvs/dotenv-stripout/bin/dotenv-stripout",
+            "/home/me/project/.venv/bin/dotenv-stripout",
             "/home/me/.nix-profile/bin/dotenv-stripout",
         ] {
             assert_eq!(temporary_location(Path::new(path)), None, "{path}");
         }
+        if cfg!(unix) {
+            let path = Path::new("/tmp/x/bin/dotenv-stripout");
+            assert_eq!(temporary_location(path), Some("a temporary directory"));
+        }
+    }
+
+    #[test]
+    fn honours_cache_and_temp_variables() {
+        in_sandbox("status::tests::honours_cache_and_temp_variables", |_| {
+            // Roots outside the real temp dir, so only the variables can match.
+            let cached = Path::new("/dotenv-stripout-cache/x/bin/d");
+            assert_eq!(temporary_location(cached), None);
+            env::set_var("UV_CACHE_DIR", "/dotenv-stripout-cache");
+            assert!(temporary_location(cached).is_some_and(|f| f.contains("uv")));
+
+            let temp = Path::new("/dotenv-stripout-temp/bin/d");
+            assert_eq!(temporary_location(temp), None);
+            env::set_var("TMPDIR", "/dotenv-stripout-temp");
+            assert_eq!(temporary_location(temp), Some("a temporary directory"));
+        });
     }
 }

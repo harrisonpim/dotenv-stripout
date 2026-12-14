@@ -755,3 +755,93 @@ fn remove_driver(flag: &str, cwd: Option<&Path>) -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_commands_as_git_would_need() {
+        let cases = [
+            ("/usr/local/bin/dotenv-stripout", "/usr/local/bin/dotenv-stripout"),
+            ("C:/Users/me/bin/dotenv-stripout.exe", "C:/Users/me/bin/dotenv-stripout.exe"),
+            ("/Users/John Doe/bin/x", "'/Users/John Doe/bin/x'"),
+            ("/home/o'brien/bin/x", r"'/home/o'\''brien/bin/x'"),
+            ("/opt/a$b/x", "'/opt/a$b/x'"),
+            ("/opt/a~b/x", "'/opt/a~b/x'"),
+            ("/opt/a=b/x", "'/opt/a=b/x'"),
+            ("/opt/a%b/x", "'/opt/a%b/x'"),
+            ("/opt/a#b/x", "'/opt/a#b/x'"),
+            ("/opt/wow!/x", "/opt/wow!/x"), // `!` alone is not a git metacharacter
+            ("/opt/wow! x/y", r"'/opt/wow'\!' x/y'"),
+        ];
+        for (text, quoted) in cases {
+            assert_eq!(quote_if_needed(text), quoted, "{text}");
+        }
+    }
+
+    #[test]
+    fn every_git_metacharacter_forces_quoting() {
+        for c in "|&;<>()$`\\\"' \t\n*?[#~=%".chars() {
+            assert!(needs_quoting(&format!("/a{c}b")), "{c:?}");
+        }
+        assert!(!needs_quoting("/opt/homebrew/bin/dotenv-stripout"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quoted_commands_round_trip_through_sh() {
+        for text in ["/Users/John Doe/x", "/a'b/c", "/a!b c", "/a$HOME`x`/c", "/a\\b c"] {
+            let script = format!("printf %s {}", sq_quote(text));
+            let output = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
+            assert_eq!(output.stdout, text.as_bytes());
+        }
+    }
+
+    #[test]
+    fn records_a_given_command_verbatim_or_the_bare_name() {
+        assert_eq!(choose_command(Some("/x/y --flag"), false).unwrap(), "/x/y --flag");
+        for blank in ["", "  ", "\t\n", "\x1c"] {
+            assert!(matches!(choose_command(Some(blank), false), Err(Error::Refused(_))));
+        }
+        assert_eq!(choose_command(None, true).unwrap(), BARE_COMMAND);
+    }
+
+    #[cfg(unix)]
+    fn script(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn records_the_executable_found_on_path() {
+        use crate::git::testing::in_sandbox;
+        in_sandbox("install::tests::records_the_executable_found_on_path", |sandbox| {
+            let recorded = |dir: &Path| {
+                env::set_var("PATH", dir);
+                choose_command(None, false).unwrap()
+            };
+            let shown = |path: &Path| quote_if_needed(&git::path_string(path));
+            let plain = sandbox.root.join("bin");
+            let spaced = sandbox.root.join("John Doe").join("bin");
+            for dir in [&plain, &spaced] {
+                script(&dir.join(BARE_COMMAND));
+                assert_eq!(recorded(dir), shown(&dir.join(BARE_COMMAND)));
+            }
+            assert!(recorded(&spaced).starts_with('\''));
+
+            // a symlink is recorded as is, not resolved
+            let link = sandbox.root.join("links").join(BARE_COMMAND);
+            fs::create_dir(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(plain.join(BARE_COMMAND), &link).unwrap();
+            assert_eq!(recorded(link.parent().unwrap()), shown(&link));
+
+            // with none on PATH, the running executable
+            let running = git::abspath(&env::current_exe().unwrap());
+            assert_eq!(recorded(&sandbox.root.join("empty")), shown(&running));
+        });
+    }
+}
