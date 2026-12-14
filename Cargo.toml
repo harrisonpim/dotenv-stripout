@@ -13,6 +13,9 @@ include = ["/src", "/README.md", "/LICENSE.md"]
 
 [dependencies]
 
+[dev-dependencies]
+proptest = { version = "1.8", default-features = false, features = ["std"] }
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
