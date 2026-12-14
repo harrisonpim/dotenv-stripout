@@ -27,23 +27,14 @@ jobs:
         with:
           persist-credentials: false
       - id: version
-        name: Compare the tag with __version__
+        name: Compare the tag with the version in Cargo.toml
         env:
           TAG: ${{ github.event.release.tag_name }}
         run: |
-          version=$(python3 - <<'PY'
-          import ast, pathlib
-          tree = ast.parse(pathlib.Path("dotenv_stripout/__init__.py").read_text())
-          for node in tree.body:
-              if isinstance(node, ast.Assign) and any(
-                  getattr(t, "id", None) == "__version__" for t in node.targets
-              ):
-                  print(node.value.value)
-          PY
-          )
-          echo "tag: $TAG, __version__: $version"
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          echo "tag: $TAG, Cargo.toml: $version"
           if [ -z "$version" ] || [ "${TAG#v}" != "$version" ]; then
-            echo "::error::release tag '$TAG' does not match __version__ '$version'"
+            echo "::error::release tag '$TAG' does not match Cargo.toml version '$version'"
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -55,11 +46,11 @@ jobs:
       contents: read
     uses: ./.github/workflows/test.yml
 
-  build:
-    name: build and smoke-test
+  sdist:
+    name: build and smoke-test the sdist
     needs: [check-version, test]
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -69,29 +60,28 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
-      - name: Build the sdist and wheel
-        run: uv build
-      - name: Smoke-test the wheel
+      - name: Build the sdist
+        run: uvx maturin sdist --out dist
+      - name: Build a wheel from it and smoke-test that
         env:
           VERSION: ${{ needs.check-version.outputs.version }}
         run: |
-          ls -l dist
-          test -f "dist/dotenv_stripout-$VERSION-py3-none-any.whl"
           test -f "dist/dotenv_stripout-$VERSION.tar.gz"
+          uv build --wheel --out-dir "$RUNNER_TEMP/wheel" "dist/dotenv_stripout-$VERSION.tar.gz"
           venv="$RUNNER_TEMP/smoke"
-          uv venv --python 3.8 "$venv"
-          uv pip install --python "$venv" "dist/dotenv_stripout-$VERSION-py3-none-any.whl"
+          uv venv "$venv"
+          uv pip install --python "$venv" "$RUNNER_TEMP"/wheel/*.whl
           "$venv/bin/dotenv-stripout" --version | grep -F "$VERSION"
           out=$(printf 'K=v\n' | "$venv/bin/dotenv-stripout")
           test "$out" = "K="
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dist
+          name: sdist
           path: dist/
           if-no-files-found: error
 
   wheels:
-    # Platform wheels carry the Rust binary; pip prefers them to the pure wheel.
+    # Each platform wheel carries the binary as the `dotenv-stripout` command.
     name: wheel (${{ matrix.target }})
     needs: [check-version, test]
     runs-on: ${{ matrix.runner }}
@@ -113,9 +103,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Drop [project.scripts]
-        # maturin refuses scripts beside a binary (see pyproject.toml).
-        run: sed -i.orig '/^\[project.scripts\]/,/^$/d' pyproject.toml && rm pyproject.toml.orig
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: ${{ matrix.target }}
@@ -147,7 +134,7 @@ jobs:
 
   publish:
     name: publish to PyPI
-    needs: [check-version, build, wheels]
+    needs: [check-version, sdist, wheels]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
@@ -158,13 +145,13 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          merge-multiple: true # every artifact: dist and wheel-*
+          merge-multiple: true # every artifact: sdist and wheel-*
           path: dist/
       - name: List the files to publish
         run: |
           ls -l dist
-          # sdist, pure wheel, and one wheel per platform target
-          test "$(ls dist | wc -l)" -eq 10
+          # the sdist and one wheel per platform target
+          test "$(ls dist | wc -l)" -eq 9
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           attestations: true

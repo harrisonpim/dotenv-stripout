@@ -147,7 +147,7 @@ fn realpath_within(path: &Path, depth: u32) -> PathBuf {
 }
 
 fn simplify_verbatim(path: PathBuf) -> PathBuf {
-    // canonicalize gives \\?\C:\... on Windows; Python's realpath does not.
+    // canonicalize gives \\?\C:\... on Windows; show the plain C:\... form.
     let text = path.to_string_lossy();
     match text.strip_prefix(r"\\?\") {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
@@ -214,6 +214,7 @@ fn create_temp(folder: &Path, name: &str) -> std::io::Result<(PathBuf, fs::File)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::testing::TempDir;
 
     fn current_block() -> Vec<u8> {
         git::block_lines().iter().map(|line| format!("{line}\n")).collect::<String>().into_bytes()
@@ -245,6 +246,8 @@ mod tests {
         let crlf = with_block(Some(b"*.png binary\r\n"));
         let expected = String::from_utf8(with(b"*.png binary\n\n")).unwrap().replace('\n', "\r\n");
         assert_eq!(crlf, expected.into_bytes());
+        assert_eq!(with_block(Some(&crlf)), crlf);
+        assert!(has_block(Some(&block)) && has_block(Some(&with(b"*.png binary\n\n"))));
         assert!(!has_block(Some(b"*.env filter=dotenvstripout\n")) && !has_block(None));
     }
 
@@ -254,5 +257,37 @@ mod tests {
             assert_eq!(without_block(&with_block(Some(content))), content);
         }
         assert_eq!(without_block(&with_block(Some(b"no newline"))), b"no newline\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_follows_symlinks_and_keeps_the_mode() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = TempDir::new();
+        let target = tmp.join("dotfiles").join("attributes");
+        fs::create_dir(target.parent().unwrap()).unwrap();
+        fs::write(&target, "old\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        let link = tmp.join("config").join("git").join("attributes");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(&target, &link).unwrap();
+
+        atomic_write(&link, b"new\n").unwrap();
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"new\n");
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o7777, 0o640);
+        let names: Vec<_> = fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, ["attributes"]); // no temp file left
+    }
+
+    #[test]
+    fn atomic_write_creates_parent_directories() {
+        let tmp = TempDir::new();
+        let path = tmp.join("a").join("b").join("attributes");
+        atomic_write(&path, b"x\n").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"x\n");
     }
 }

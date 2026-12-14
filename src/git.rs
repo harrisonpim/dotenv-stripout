@@ -171,7 +171,7 @@ pub fn describe_failure<S: AsRef<OsStr>>(args: &[S], output: &Output) -> String 
     format!("{command} failed with exit code {}", exit_code(output))
 }
 
-/// The exit code, or minus the signal that killed it (as Python reports it).
+/// The exit code, or minus the signal that killed it.
 pub fn exit_code(output: &Output) -> i32 {
     #[cfg(unix)]
     {
@@ -263,7 +263,7 @@ pub fn require_repo() -> Result<Repo, Error> {
     find_repo(None)?.ok_or_else(|| Error::env("not inside a git work tree"))
 }
 
-/// Lines as Python's splitlines() would give them for git's output.
+/// git's output as lines, without their terminators.
 fn split_lines(data: &[u8]) -> Vec<&[u8]> {
     let mut lines: Vec<&[u8]> = data.split(|&b| b == b'\n').collect();
     if lines.last() == Some(&&b""[..]) {
@@ -285,7 +285,7 @@ pub struct Outside {
 
 impl Outside {
     pub fn new() -> Result<Outside, Error> {
-        // Like Python's tempfile, fall back to other places if TMPDIR is unusable.
+        // Fall back to other places if TMPDIR is unusable.
         let mut first_error = None;
         let mut made = None;
         for dir in temp_candidates() {
@@ -628,7 +628,7 @@ pub fn path_bytes(path: &Path) -> Vec<u8> {
     }
 }
 
-/// Lexically normalise a path, as Python's os.path.normpath does.
+/// Lexically normalise a path: drop `.`, fold `dir/..`, and collapse separators.
 pub fn normpath(path: &Path) -> PathBuf {
     let mut parts: Vec<Component> = Vec::new();
     for component in path.components() {
@@ -711,8 +711,96 @@ pub fn os_string(text: &str) -> OsString {
 }
 
 #[cfg(test)]
+pub mod testing {
+    use std::env;
+    use std::fs;
+    use std::ops::Deref;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    const ROOT_VAR: &str = "DOTENV_STRIPOUT_TEST_SANDBOX";
+
+    /// A fresh directory under the system temp dir, removed when dropped.
+    pub struct TempDir(PathBuf);
+
+    impl TempDir {
+        pub fn new() -> TempDir {
+            TempDir(super::make_temp_dir(&env::temp_dir(), "dotenv-stripout-test-").unwrap())
+        }
+    }
+
+    impl Deref for TempDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Where a sandboxed test's home, XDG config and global git config are.
+    pub struct Sandbox {
+        pub root: PathBuf,
+        pub home: PathBuf,
+        pub xdg: PathBuf,
+        pub global_config: PathBuf,
+    }
+
+    impl Sandbox {
+        fn new(root: &Path) -> Sandbox {
+            Sandbox {
+                root: root.to_path_buf(),
+                home: root.join("home"),
+                xdg: root.join("xdg"),
+                global_config: root.join("gitconfig"),
+            }
+        }
+    }
+
+    /// Run `body` in a copy of this test binary that runs only `test` (the
+    /// caller's own name), with HOME, XDG_CONFIG_HOME and GIT_CONFIG_GLOBAL in
+    /// a fresh temp dir and no system git config. There the body may change
+    /// the environment without racing other tests or reaching the real config.
+    pub fn in_sandbox(test: &str, body: impl FnOnce(&Sandbox)) {
+        if let Some(root) = env::var_os(ROOT_VAR) {
+            body(&Sandbox::new(Path::new(&root)));
+            return;
+        }
+        let root = TempDir::new();
+        let sandbox = Sandbox::new(&root);
+        for dir in [&sandbox.home, &sandbox.xdg] {
+            fs::create_dir(dir).unwrap();
+        }
+        let output = Command::new(env::current_exe().unwrap())
+            .args([test, "--exact"])
+            .env(ROOT_VAR, &sandbox.root)
+            .env("HOME", &sandbox.home)
+            .env("USERPROFILE", &sandbox.home)
+            .env("XDG_CONFIG_HOME", &sandbox.xdg)
+            .env("GIT_CONFIG_GLOBAL", &sandbox.global_config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // "1 passed" also proves that `test` named a test.
+        assert!(
+            output.status.success() && stdout.contains(" 1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use testing::{in_sandbox, Sandbox};
 
     #[test]
     fn parses_git_versions() {
@@ -720,6 +808,7 @@ mod tests {
             ("git version 2.47.0", &[2, 47, 0]),
             ("git version 2.39.3 (Apple Git-146)", &[2, 39, 3]),
             ("git version 2.43.0.windows.1", &[2, 43, 0]),
+            ("git version 2.34.1", &[2, 34, 1]),
             ("git version 3.0.0-rc1", &[3, 0, 0]),
             ("garbage", &[0]),
         ];
@@ -730,11 +819,81 @@ mod tests {
     }
 
     #[test]
+    fn block_has_one_pattern_per_line() {
+        let lines = block_lines();
+        let last = lines.len() - 1;
+        assert_eq!(lines[0], "# >>> dotenv-stripout (managed) >>>");
+        assert_eq!(lines[last], "# <<< dotenv-stripout <<<");
+        assert_eq!(lines[1..3], ["*.env filter=dotenvstripout", "*.env.* filter=dotenvstripout"]);
+        for line in &lines[1..last] {
+            let words: Vec<&str> = line.split(' ').collect();
+            assert!(matches!(words[..], [_, "filter=dotenvstripout" | "-filter"]), "{line}");
+            assert!(!line.contains('#'), "{line}");
+        }
+        assert!(!lines.iter().any(|line| line == "*.env.sh -filter"));
+        // templates first, in this order
+        let templates = [
+            "*.env.example -filter",
+            "*.env.sample -filter",
+            "*.env.template -filter",
+            "*.env.*.example -filter",
+            "*.env.*.sample -filter",
+            "*.env.*.template -filter",
+            "*.env.dist -filter",
+            "*.env.defaults -filter",
+            "example.env -filter",
+            "sample.env -filter",
+            "template.env -filter",
+        ];
+        assert_eq!(lines[3..14], templates);
+        for extension in [
+            "ts", "js", "mjs", "cjs", "tsx", "mts", "cts", "py", "rb", "php", "go", "rs", "java",
+            "kt",
+        ] {
+            assert!(lines.contains(&format!("*.env.{extension} -filter")), "{extension}");
+        }
+    }
+
+    #[test]
     fn matches_candidate_names() {
-        for name in [".env", ".env.local", "prod.env", ".ENV", ".env.sh", "a.env.b"] {
+        for name in [
+            ".env",
+            "prod.env",
+            ".env.local",
+            ".env.production.local",
+            ".env.sh",
+            "Prod.ENV",
+            ".ENV",
+            ".env.example.local",
+            "my-example.env",
+            "a.env.b",
+        ] {
             assert!(is_candidate_name(name), "{name}");
         }
-        for name in [".env.example", "example.env", ".env.ts", "x.sops.env", ".envrc", "env"] {
+        for name in [
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+            ".env.local.example",
+            ".env.development.sample",
+            ".env.production.template",
+            ".env.dist",
+            "app.env.dist",
+            ".env.defaults",
+            "example.env",
+            "sample.env",
+            "template.env",
+            ".env.vault",
+            "secrets.enc.env",
+            "secrets.sops.env",
+            "x.sops.env",
+            "config.env.ts",
+            ".env.ts",
+            "settings.env.py",
+            ".envrc",
+            "env",
+            ".environment",
+        ] {
             assert!(!is_candidate_name(name), "{name}");
         }
         assert!(glob_match("a.env.b.c", "*.env.*") && !glob_match("a.env", "*.env.*"));
@@ -760,5 +919,39 @@ mod tests {
         {
             assert_eq!(normpath(Path::new(path)), PathBuf::from(normal), "{path}");
         }
+    }
+
+    #[test]
+    fn xdg_attributes_path_follows_xdg_config_home() {
+        in_sandbox("git::tests::xdg_attributes_path_follows_xdg_config_home", |sandbox| {
+            assert_eq!(xdg_attributes_path(), sandbox.xdg.join("git").join("attributes"));
+            env::set_var("XDG_CONFIG_HOME", "");
+            let fallback = sandbox.home.join(".config").join("git").join("attributes");
+            assert_eq!(xdg_attributes_path(), fallback);
+        });
+    }
+
+    fn check_global_attributes_path(sandbox: &Sandbox) {
+        let xdg_attributes = sandbox.xdg.join("git").join("attributes");
+        assert_eq!(global_attributes_path(None).unwrap(), xdg_attributes);
+        fs::write(&sandbox.global_config, "[core]\n\tattributesFile = ~/custom\n").unwrap();
+        assert_eq!(global_attributes_path(None).unwrap(), sandbox.home.join("custom"));
+    }
+
+    #[test]
+    fn global_attributes_path_is_never_gitconfig() {
+        in_sandbox(
+            "git::tests::global_attributes_path_is_never_gitconfig",
+            check_global_attributes_path,
+        );
+    }
+
+    #[test]
+    fn global_attributes_path_without_git_var() {
+        // git before 2.42 has no `git var GIT_ATTR_GLOBAL`
+        in_sandbox("git::tests::global_attributes_path_without_git_var", |sandbox| {
+            VERSION.set(vec![2, 34, 0]).unwrap();
+            check_global_attributes_path(sandbox);
+        });
     }
 }
