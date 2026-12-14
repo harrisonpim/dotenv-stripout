@@ -30,7 +30,7 @@ You need git 2.34+. Install it as a tool, so that it has a permanent path:
 uv tool install dotenv-stripout   # or: pipx install dotenv-stripout
 ```
 
-On Linux, macOS and Windows this installs a small native binary. On other platforms, pip installs the pure-Python version (Python 3.8+), which behaves the same.
+This installs a small native binary, with no Python code or dependencies. Wheels cover Linux, macOS and Windows on x86-64 and arm64; elsewhere pip builds it from source, which needs [Rust](https://rustup.rs/). With Rust you can also `cargo install dotenv-stripout`.
 
 Then, in a repo:
 
