@@ -35,7 +35,9 @@ fn usage_errors_exit_2() {
         &["--stdin"],
         &["strip", "a", "b"],
         &["status", "--shared"],
-        &["status", "--"],
+        &["status", "extra"],
+        &["uninstall", "--glo"],
+        &["strip", "-1"],
         &["install", "--", "--dry-run"],
         &["check", "--staged=x"],
     ];
