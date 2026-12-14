@@ -59,7 +59,7 @@ A filter only runs on machines where it is installed. For a team:
    ```
 
    With husky, lefthook or a plain git hook, run `dotenv-stripout check --staged`. In a package.json `prepare` script, `dotenv-stripout install --if-repo` does nothing outside a git repo.
-3. Check in CI: `uvx dotenv-stripout check --rev HEAD`.
+3. Check in CI. `uvx dotenv-stripout check --range origin/main..HEAD` checks every commit a branch adds, and `--format github` turns the findings into annotations on a pull request.
 
 `check` prints one line per problem, such as `.env:2: DATABASE_URL has a value`, and never prints the value.
 
@@ -90,7 +90,7 @@ The filter applies to `*.env` and `*.env.*`, but not to templates (`.env.example
 | `install [--global \| --shared]` | Set up the filter for this repo, for every repo, or for the team via `.gitattributes`. Also takes `--portable`, `--command CMD`, `--if-repo` and `--dry-run`. |
 | `uninstall [--global \| --shared]` | Remove it. |
 | `status [--global]` | Exit 0 if the repo is protected. |
-| `check [--staged \| --rev REV]` | Fail if a staged or committed `.env` file holds values. |
+| `check [--staged \| --rev REV \| --range A..B]` | Fail if a staged `.env` file, one in a commit, or one that any commit in a range added holds values. Also takes `--format github`. |
 | `strip [FILE]` | Print the stripped file, for example `dotenv-stripout strip .env > .env.example`. |
 
 If git says `clean filter 'dotenvstripout' failed`, the filter couldn't run (usually because the tool was reinstalled or moved), so nothing was staged. Run `dotenv-stripout install` again.

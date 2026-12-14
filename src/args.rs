@@ -6,6 +6,7 @@
 use std::ffi::OsString;
 use std::io::{self, Write};
 
+use crate::check::{Format, Target};
 use crate::install::{InstallOptions, Scope};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -34,15 +35,20 @@ Exit codes: 0 ok, 1 findings / not protected / refused, 2 usage error, 3
 environment error.";
 
 /// An option a command accepts. Options sharing a nonzero `group` are
-/// mutually exclusive.
+/// mutually exclusive. A value must be one of `choices`, unless it is empty.
 struct Spec {
     name: &'static str,
     value: bool,
     group: u8,
+    choices: &'static [&'static str],
 }
 
 const fn flag(name: &'static str, group: u8) -> Spec {
-    Spec { name, value: false, group }
+    Spec { name, value: false, group, choices: &[] }
+}
+
+const fn takes_value(name: &'static str, group: u8) -> Spec {
+    Spec { name, value: true, group, choices: &[] }
 }
 
 struct Subcommand {
@@ -80,20 +86,26 @@ positional arguments:
     },
     Subcommand {
         name: "check",
-        usage: "usage: dotenv-stripout check [-h] [--staged | --rev REV] [--require-filter]",
-        help: "Fail (exit 1) if a .env file in the index, or in the tree of REV, still holds
-values. Reads only what git stores, never the working tree. Prints keys and
-line numbers, never values.
+        usage: "usage: dotenv-stripout check [-h] [--staged | --rev REV | --range A..B]
+                             [--require-filter] [--format FORMAT]",
+        help: "Fail (exit 1) if a .env file in the index, in the tree of REV, or in any
+commit in a range still holds values. Reads only what git stores, never the
+working tree. Prints keys and line numbers, never values.
 
 options:
   --staged          check the index (default)
   --rev REV         check the tree of a commit
+  --range A..B      check every .env file that the commits in A..B added or
+                    changed (as `git log A..B` lists them)
   --require-filter  also fail if the filter is not installed for this
-                    repository",
+                    repository
+  --format FORMAT   text (default), or github: GitHub Actions annotations",
         options: &[
             flag("--staged", 1),
-            Spec { name: "--rev", value: true, group: 1 },
+            takes_value("--rev", 1),
+            takes_value("--range", 1),
             flag("--require-filter", 0),
+            Spec { name: "--format", value: true, group: 0, choices: &["text", "github"] },
         ],
         positionals: 0,
     },
@@ -120,7 +132,7 @@ SCOPE
             flag("--global", 1),
             flag("--shared", 1),
             flag("--portable", 2),
-            Spec { name: "--command", value: true, group: 2 },
+            takes_value("--command", 2),
             flag("--if-repo", 0),
             flag("--dry-run", 0),
         ],
@@ -162,7 +174,7 @@ pub enum Action {
 
 pub enum Command {
     Strip(Option<OsString>),
-    Check { rev: Option<String>, require_filter: bool },
+    Check { target: Target, format: Format, require_filter: bool },
     Install(InstallOptions),
     Uninstall(Option<Scope>),
     Status { global: bool },
@@ -210,12 +222,24 @@ impl Parsed {
         })
     }
 
+    fn target(&self) -> Target {
+        match (self.value("--rev"), self.value("--range")) {
+            (Some(rev), _) => Target::Rev(rev),
+            (_, Some(range)) => Target::Range(range),
+            _ => Target::Staged,
+        }
+    }
+
     fn action(self) -> Action {
         let command = match self.command {
             "clean" => return Action::Filter,
             "strip" => Command::Strip(self.positionals.first().cloned()),
             "check" => Command::Check {
-                rev: self.value("--rev"),
+                target: self.target(),
+                format: match self.value("--format").as_deref() {
+                    Some("github") => Format::Github,
+                    _ => Format::Text,
+                },
                 require_filter: self.has("--require-filter"),
             },
             "install" => Command::Install(InstallOptions {
@@ -326,6 +350,15 @@ fn parse_subcommand(
                 _ => return Err(fail(format!("argument {name}: expected one argument"))),
             },
         };
+        if let Some(value) = value.as_deref().filter(|_| !spec.choices.is_empty()) {
+            if !spec.choices.contains(&value) {
+                let choices: Vec<String> = spec.choices.iter().map(|c| format!("'{c}'")).collect();
+                return Err(fail(format!(
+                    "argument {name}: invalid choice: '{value}' (choose from {})",
+                    choices.join(", ")
+                )));
+            }
+        }
         if spec.group != 0 {
             let clash = parsed.options.iter().find(|(other, _)| {
                 *other != name
@@ -365,7 +398,17 @@ mod tests {
         assert!(matches!(parse_args(&["-V"]), Ok(Action::Print(v)) if v.ends_with(VERSION)));
         assert!(matches!(
             parse_args(&["check", "--rev", "HEAD"]),
-            Ok(Action::Run(Command::Check { rev: Some(rev), require_filter: false })) if rev == "HEAD"
+            Ok(Action::Run(Command::Check { target: Target::Rev(rev), format: Format::Text, require_filter: false }))
+                if rev == "HEAD"
+        ));
+        assert!(matches!(
+            parse_args(&["check", "--range=main..HEAD", "--format", "github"]),
+            Ok(Action::Run(Command::Check { target: Target::Range(range), format: Format::Github, .. }))
+                if range == "main..HEAD"
+        ));
+        assert!(matches!(
+            parse_args(&["check"]),
+            Ok(Action::Run(Command::Check { target: Target::Staged, .. }))
         ));
         assert!(matches!(
             parse_args(&["install", "--command=dotenv-stripout --x", "--shared"]),
@@ -413,5 +456,13 @@ mod tests {
             "argument --rev: expected one argument"
         );
         assert!(usage_message(&["frob"]).starts_with("argument COMMAND: invalid choice: 'frob'"));
+        assert_eq!(
+            usage_message(&["check", "--rev", "HEAD", "--range", "a..b"]),
+            "argument --range: not allowed with argument --rev"
+        );
+        assert_eq!(
+            usage_message(&["check", "--format", "json"]),
+            "argument --format: invalid choice: 'json' (choose from 'text', 'github')"
+        );
     }
 }

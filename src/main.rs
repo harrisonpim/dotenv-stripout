@@ -183,7 +183,9 @@ fn prepare_git_env() {
 fn run_command(command: Command) -> Result<ExitCode, Error> {
     match command {
         Command::Strip(path) => strip_command(path),
-        Command::Check { rev, require_filter } => check::run_check(rev.as_deref(), require_filter),
+        Command::Check { target, format, require_filter } => {
+            check::run_check(&target, format, require_filter)
+        }
         Command::Install(options) => install::install(&options).map(|()| ExitCode::SUCCESS),
         Command::Uninstall(scope) => install::uninstall(scope).map(|()| ExitCode::SUCCESS),
         Command::Status { global } => status::status(global),
