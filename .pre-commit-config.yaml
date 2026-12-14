@@ -3,21 +3,19 @@
 #
 #   uvx pre-commit install   # or: uvx prek install
 repos:
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.7
-    hooks:
-      - id: ruff-check
-        args: [--fix]
-      - id: ruff-format
-        types_or: [python, pyi]
-
   - repo: local
     hooks:
+      - id: cargo-fmt
+        name: cargo fmt
+        entry: cargo fmt --check
+        language: system
+        types: [rust]
+        pass_filenames: false
+
       # Dogfood the hook we ship: fail if a staged .env file still holds values.
-      # Runs the working copy of the package from this checkout.
       - id: dotenv-stripout
         name: dotenv-stripout check --staged
-        entry: uv run --quiet dotenv-stripout check --staged
+        entry: cargo run --quiet -- check --staged
         language: system
         pass_filenames: false
         always_run: true

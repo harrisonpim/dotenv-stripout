@@ -1,12 +1,14 @@
+# The PyPI package is the Rust binary, built into a platform wheel by maturin.
+# The version comes from Cargo.toml.
 [build-system]
-requires = ["flit_core >=3.4,<4"]
-build-backend = "flit_core.buildapi"
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
 
 [project]
 name = "dotenv-stripout"
-dynamic = ["version", "description"]
+dynamic = ["version"]
+description = "A git filter that strips the values from committed .env files"
 readme = "README.md"
-requires-python = ">=3.8"
 license = { text = "MIT" }
 authors = [{ name = "Harrison Pim", email = "hello@harrisonpim.com" }]
 keywords = ["dotenv", "env", "git", "filter", "secrets", "gitattributes"]
@@ -16,80 +18,14 @@ classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
-    "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.8",
-    "Programming Language :: Python :: 3.9",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
-    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
     "Topic :: Security",
     "Topic :: Software Development :: Version Control :: Git",
 ]
-# No runtime dependencies, on purpose: the clean filter runs on every
-# `git add` of a .env file and must start fast and never break on an upgrade.
-dependencies = []
 
 [project.urls]
 Homepage = "https://github.com/harrisonpim/dotenv-stripout"
 Issues = "https://github.com/harrisonpim/dotenv-stripout/issues"
 
-[project.scripts]
-dotenv-stripout = "dotenv_stripout.cli:main"
-
-[dependency-groups]
-dev = [
-    "pytest",
-    "hypothesis",
-    "python-dotenv",
-    "ruff",
-]
-
-[tool.flit.module]
-name = "dotenv_stripout"
-
-[tool.flit.sdist]
-include = [
-    "CONTRIBUTING.md",
-    "tests/",
-]
-# flit_core 3.4 has no recursive (**) globs, so list the cache dirs one level at a time.
-exclude = [
-    "tests/differential/node_modules",
-    "tests/__pycache__",
-    "tests/*/__pycache__",
-]
-
-[tool.ruff]
-line-length = 88
-target-version = "py38"
-extend-exclude = ["tests/differential/node_modules"]
-
-[tool.ruff.lint]
-# Runtime code supports Python 3.8, so annotations use `typing` (List, Tuple,
-# Optional) rather than PEP 585/604 builtins; `__slots__` follow field order;
-# %-formatting is fine.
-ignore = ["UP006", "UP007", "UP031", "UP035", "UP045", "RUF023"]
-
-[tool.ruff.lint.per-file-ignores]
-# Fail closed: the entry points catch every exception so that no traceback
-# (which could show file contents) ever reaches git's stderr.
-"dotenv_stripout/cli.py" = ["BLE001"]
-"dotenv_stripout/__main__.py" = ["BLE001"]
-
-[tool.ruff.format]
-# Code blocks in the docs are laid out by hand.
-exclude = ["*.md"]
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-
-# Platform wheels, which CI builds with `maturin build` after deleting
-# [project.scripts] (maturin refuses scripts beside a binary): the Rust binary
-# is the `dotenv-stripout` command, and this package still runs `python -m`.
 [tool.maturin]
 bindings = "bin"
-python-source = "."
-module-name = "dotenv_stripout"
