@@ -1,4 +1,7 @@
-//! The command line, parsed as Python's argparse would parse it.
+//! The command line.
+//!
+//! Options are spelled in full, as `--opt value` or `--opt=value`; anything
+//! else that starts with `-` is an error, so a FILE that does needs `--` first.
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -230,71 +233,34 @@ impl Parsed {
     }
 }
 
-/// The option `arg` names: exact, or a unique prefix (as argparse allows).
-fn find_option<'a>(arg: &str, names: &[&'a str]) -> Result<Option<&'a str>, String> {
-    if let Some(name) = names.iter().find(|n| **n == arg) {
-        return Ok(Some(name));
-    }
-    if !arg.starts_with("--") {
-        return Ok(None);
-    }
-    let found: Vec<&str> = names.iter().copied().filter(|n| n.starts_with(arg)).collect();
-    match found[..] {
-        [] => Ok(None),
-        [name] => Ok(Some(name)),
-        _ => Err(format!("ambiguous option: {arg} could match {}", found.join(", "))),
-    }
+/// Whether `arg` is a positional (or an option's value) rather than an option.
+fn is_positional(arg: &str) -> bool {
+    arg == "-" || !arg.starts_with('-')
 }
 
-/// Whether argparse would read `arg` as a positional (or an option's value)
-/// rather than as an option: negative numbers and words with spaces count.
-fn looks_positional(arg: &str, names: &[&str]) -> bool {
-    if !arg.starts_with('-') || arg == "-" {
-        return true;
-    }
-    let word = arg.split_once('=').map_or(arg, |(word, _)| word);
-    if names.contains(&arg) || names.contains(&word) {
-        return false;
-    }
-    if arg.starts_with("--") && names.iter().any(|n| n.starts_with(word)) {
-        return false;
-    }
-    is_negative_number(arg) || arg.contains(' ')
-}
-
-/// argparse's `^-\d+$|^-\d*\.\d+$`.
-fn is_negative_number(arg: &str) -> bool {
-    let Some(number) = arg.strip_prefix('-') else { return false };
-    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
-    match number.split_once('.') {
-        None => !number.is_empty() && digits(number),
-        Some((whole, fraction)) => digits(whole) && !fraction.is_empty() && digits(fraction),
-    }
+fn unrecognized(args: &[String]) -> Usage {
+    Usage::top(format!("unrecognized arguments: {}", args.join(" ")))
 }
 
 pub fn parse(args: &[OsString]) -> Result<Action, Usage> {
-    let mut unrecognized = Vec::new();
+    let mut unknown = Vec::new();
     let mut rest = args.iter();
-    let top_names = ["--help", "--version", "-h", "-V", "-v"];
     let command = loop {
         let Some(arg) = rest.next() else { break None };
         let text = arg.to_string_lossy();
-        if text == "--" {
-            break rest.next();
-        }
-        if looks_positional(&text, &top_names) {
-            break Some(arg);
-        }
-        match find_option(&text, &top_names) {
-            Ok(Some("--help" | "-h")) => return Ok(Action::Print(format!("{USAGE}\n{HELP}"))),
-            Ok(Some(_)) => return Ok(Action::Print(format!("dotenv-stripout {VERSION}"))),
-            Ok(None) => unrecognized.push(text.into_owned()),
-            Err(message) => return Err(Usage::top(message)),
+        match &*text {
+            "--" => break rest.next(),
+            "-h" | "--help" => return Ok(Action::Print(format!("{USAGE}\n{HELP}"))),
+            "-V" | "-v" | "--version" => {
+                return Ok(Action::Print(format!("dotenv-stripout {VERSION}")))
+            }
+            _ if is_positional(&text) => break Some(arg),
+            _ => unknown.push(text.into_owned()),
         }
     };
     let Some(command) = command else {
-        if !unrecognized.is_empty() {
-            return Err(Usage::top(format!("unrecognized arguments: {}", unrecognized.join(" "))));
+        if !unknown.is_empty() {
+            return Err(unrecognized(&unknown));
         }
         return Ok(Action::Overview);
     };
@@ -306,70 +272,57 @@ pub fn parse(args: &[OsString]) -> Result<Action, Usage> {
             choices.join(", ")
         )));
     };
-    parse_subcommand(sub, rest.cloned().collect(), unrecognized)
+    parse_subcommand(sub, rest.cloned().collect(), unknown)
 }
 
 fn parse_subcommand(
     sub: &'static Subcommand,
     args: Vec<OsString>,
-    mut unrecognized: Vec<String>,
+    mut unknown: Vec<String>,
 ) -> Result<Action, Usage> {
     let fail = |message: String| Usage {
         usage: sub.usage,
         prog: format!("dotenv-stripout {}", sub.name),
         message,
     };
-    let mut names: Vec<&str> = sub.options.iter().map(|s| s.name).collect();
-    names.extend(["--help", "-h"]);
     let mut parsed = Parsed { command: sub.name, options: Vec::new(), positionals: Vec::new() };
     let mut args = args.into_iter();
     let mut only_positionals = false;
     while let Some(arg) = args.next() {
         let text = arg.to_string_lossy().into_owned();
-        if only_positionals || looks_positional(&text, &names) {
+        if only_positionals || is_positional(&text) {
             if parsed.positionals.len() < sub.positionals {
                 parsed.positionals.push(arg);
             } else {
-                unrecognized.push(text);
+                unknown.push(text);
             }
             continue;
         }
         if text == "--" {
             only_positionals = true;
-            if sub.positionals == 0 {
-                unrecognized.push(text); // as argparse reports it
-            }
             continue;
         }
-        if text == "-h" || find_option(&text, &["--help"]) == Ok(Some("--help")) {
+        if text == "-h" || text == "--help" {
             let help = sub.help.replace("SCOPE", SCOPE_HELP);
             return Ok(Action::Print(format!("{}\n\n{help}", sub.usage)));
         }
         let (word, inline) = match text.split_once('=') {
-            Some((word, value)) if word.starts_with("--") => {
-                (word.to_string(), Some(value.to_string()))
-            }
-            _ => (text.clone(), None),
+            Some((word, value)) => (word, Some(value.to_string())),
+            None => (&*text, None),
         };
-        let name = match find_option(&word, &names[..sub.options.len()]) {
-            Ok(Some(name)) => name,
-            Ok(None) => {
-                unrecognized.push(text);
-                continue;
-            }
-            Err(message) => return Err(fail(message)),
+        let Some(spec) = sub.options.iter().find(|s| s.name == word) else {
+            unknown.push(text);
+            continue;
         };
-        let spec = sub.options.iter().find(|s| s.name == name).expect("known option");
+        let name = spec.name;
         let value = match (spec.value, inline) {
             (false, None) => None,
             (false, Some(value)) => {
                 return Err(fail(format!("argument {name}: ignored explicit argument '{value}'")))
             }
             (true, Some(value)) => Some(value),
-            (true, None) => match args.next() {
-                Some(next) if looks_positional(&next.to_string_lossy(), &names) => {
-                    Some(next.to_string_lossy().into_owned())
-                }
+            (true, None) => match args.next().map(|next| next.to_string_lossy().into_owned()) {
+                Some(next) if is_positional(&next) => Some(next),
                 _ => return Err(fail(format!("argument {name}: expected one argument"))),
             },
         };
@@ -384,8 +337,8 @@ fn parse_subcommand(
         }
         parsed.options.push((name, value));
     }
-    if !unrecognized.is_empty() {
-        return Err(Usage::top(format!("unrecognized arguments: {}", unrecognized.join(" "))));
+    if !unknown.is_empty() {
+        return Err(unrecognized(&unknown));
     }
     Ok(parsed.action())
 }
@@ -414,31 +367,38 @@ mod tests {
             parse_args(&["check", "--rev", "HEAD"]),
             Ok(Action::Run(Command::Check { rev: Some(rev), require_filter: false })) if rev == "HEAD"
         ));
-        // a unique prefix names an option, as in argparse
         assert!(matches!(
-            parse_args(&["uninstall", "--glo"]),
-            Ok(Action::Run(Command::Uninstall(Some(Scope::Global))))
+            parse_args(&["install", "--command=dotenv-stripout --x", "--shared"]),
+            Ok(Action::Run(Command::Install(InstallOptions { scope: Some(Scope::Shared), command: Some(c), .. })))
+                if c == "dotenv-stripout --x"
         ));
     }
 
     #[test]
-    fn arguments_that_look_like_options() {
-        for name in ["-1", "-.5", "- spaced"] {
+    fn options_are_spelled_in_full() {
+        assert_eq!(usage_message(&["uninstall", "--glo"]), "unrecognized arguments: --glo");
+        assert_eq!(usage_message(&["--vers"]), "unrecognized arguments: --vers");
+    }
+
+    #[test]
+    fn a_file_that_starts_with_a_dash_follows_double_dash() {
+        assert_eq!(usage_message(&["strip", "-1"]), "unrecognized arguments: -1");
+        for name in ["-1", "-x", "--", "-"] {
             assert!(matches!(
-                parse_args(&["strip", name]),
+                parse_args(&["strip", "--", name]),
                 Ok(Action::Run(Command::Strip(Some(path)))) if path == name
             ));
         }
         assert!(matches!(
-            parse_args(&["strip", "--", "-x"]),
-            Ok(Action::Run(Command::Strip(Some(path)))) if path == "-x"
+            parse_args(&["strip", "-"]),
+            Ok(Action::Run(Command::Strip(Some(path)))) if path == "-"
         ));
-        assert_eq!(usage_message(&["strip", "-1."]), "unrecognized arguments: -1.");
     }
 
     #[test]
     fn usage_errors() {
-        assert_eq!(usage_message(&["status", "--"]), "unrecognized arguments: --");
+        assert!(matches!(parse_args(&["status", "--"]), Ok(Action::Run(Command::Status { .. }))));
+        assert_eq!(usage_message(&["status", "x"]), "unrecognized arguments: x");
         assert_eq!(
             usage_message(&["install", "--local", "--global"]),
             "argument --global: not allowed with argument --local"
@@ -448,6 +408,10 @@ mod tests {
             "argument --staged: ignored explicit argument 'x'"
         );
         assert_eq!(usage_message(&["check", "--rev"]), "argument --rev: expected one argument");
+        assert_eq!(
+            usage_message(&["check", "--rev", "--staged"]),
+            "argument --rev: expected one argument"
+        );
         assert!(usage_message(&["frob"]).starts_with("argument COMMAND: invalid choice: 'frob'"));
     }
 }
