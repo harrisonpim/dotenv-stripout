@@ -1,0 +1,28 @@
+{
+  "name": "dotenv-stripout",
+  "version": "0.0.0",
+  "description": "A git filter that strips the values from committed .env files",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/harrisonpim/dotenv-stripout.git"
+  },
+  "keywords": [
+    "dotenv",
+    "env",
+    "git",
+    "filter",
+    "secrets"
+  ],
+  "bin": {
+    "dotenv-stripout": "bin/dotenv-stripout.js"
+  },
+  "files": [
+    "bin",
+    "binaries"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "preferUnplugged": true
+}

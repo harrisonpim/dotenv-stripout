@@ -15,6 +15,9 @@ use crate::status::shown;
 use crate::{emit_err, emit_out, warn, Error};
 
 pub const BARE_COMMAND: &str = "dotenv-stripout";
+/// Set by the npm launcher to this binary's path inside node_modules, one that
+/// stays valid across upgrades, so git runs the binary rather than node.
+const SELF_VAR: &str = "DOTENV_STRIPOUT_SELF";
 const DRIVER_KEYS: &[&str] = &["clean", "smudge", "required"];
 // git runs a filter command through sh if it holds any of these
 // (run-command.c); otherwise it execs it directly.
@@ -103,8 +106,9 @@ pub fn which(name: &str) -> Option<PathBuf> {
     None
 }
 
-/// The clean command to record: CMD as given, the bare name, or the absolute
-/// path of the executable on PATH (else this one).
+/// The clean command to record: CMD as given, the bare name, or an absolute
+/// path: the one the npm launcher passed, else the executable on PATH, else
+/// this one.
 pub fn choose_command(command: Option<&str>, portable: bool) -> Result<String, Error> {
     if let Some(command) = command {
         // Blank also covers the separators \x1c to \x1f.
@@ -119,7 +123,8 @@ pub fn choose_command(command: Option<&str>, portable: bool) -> Result<String, E
     if portable {
         return Ok(BARE_COMMAND.to_string());
     }
-    let path = which(BARE_COMMAND).or_else(|| env::current_exe().ok());
+    let launched = env::var_os(SELF_VAR).map(PathBuf::from).filter(|p| is_executable(p));
+    let path = launched.or_else(|| which(BARE_COMMAND)).or_else(|| env::current_exe().ok());
     match path {
         Some(path) => Ok(quote_if_needed(&git::path_string(&git::abspath(&path)))),
         None => Err(Error::env(
@@ -842,6 +847,13 @@ mod tests {
             // with none on PATH, the running executable
             let running = git::abspath(&env::current_exe().unwrap());
             assert_eq!(recorded(&sandbox.root.join("empty")), shown(&running));
+
+            // the npm launcher's path wins over PATH, if it is executable
+            let launched = sandbox.root.join("node_modules").join(BARE_COMMAND);
+            env::set_var(SELF_VAR, &launched);
+            assert_eq!(recorded(&plain), shown(&plain.join(BARE_COMMAND)));
+            script(&launched);
+            assert_eq!(recorded(&plain), shown(&launched));
         });
     }
 }

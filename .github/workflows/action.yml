@@ -1,0 +1,120 @@
+name: Action
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  action:
+    name: action (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      # Shallow, so the next steps check that the action fetches the history.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Build the binary
+        run: cargo build --locked --release
+
+      - name: Check this repository for the triggering event
+        uses: ./
+        with:
+          binary: target/release/dotenv-stripout
+
+      - name: Sandbox git from the runner's config
+        run: |
+          sandbox="$RUNNER_TEMP/sandbox"
+          mkdir -p "$sandbox/home" "$sandbox/xdg"
+          {
+            echo "HOME=$sandbox/home"
+            echo "XDG_CONFIG_HOME=$sandbox/xdg"
+            echo "GIT_CONFIG_GLOBAL=$sandbox/gitconfig"
+            echo "GIT_CONFIG_NOSYSTEM=1"
+          } >>"$GITHUB_ENV"
+      - id: fixture
+        name: Make a repository whose history once held a value
+        working-directory: ${{ runner.temp }}
+        run: |
+          git config --global user.name test
+          git config --global user.email test@example.com
+          git init -q fixture
+          cd fixture
+          commit() { printf '%s\n' "$2" >"$1" && git add "$1" && git commit -qm "$1" && git rev-parse HEAD; }
+          {
+            echo "base=$(commit .env 'KEY=')"
+            echo "clean=$(commit .env.example 'OTHER=')"
+            echo "leaky=$(commit .env 'KEY=secret')"
+            echo "tip=$(commit .env 'KEY=')"
+          } >>"$GITHUB_OUTPUT"
+
+      - id: leaky
+        name: A range with a value fails
+        continue-on-error: true
+        uses: ./
+        with:
+          binary: target/release/dotenv-stripout
+          working-directory: ${{ runner.temp }}/fixture
+          args: check --format github --range ${{ steps.fixture.outputs.clean }}..${{ steps.fixture.outputs.tip }}
+      - name: A clean range passes
+        uses: ./
+        with:
+          binary: target/release/dotenv-stripout
+          working-directory: ${{ runner.temp }}/fixture
+          args: check --format github --range ${{ steps.fixture.outputs.base }}..${{ steps.fixture.outputs.clean }}
+      - name: Check that the range with a value failed
+        env:
+          OUTCOME: ${{ steps.leaky.outcome }}
+        run: test "$OUTCOME" = failure
+
+      - name: Check what the action runs for each event
+        working-directory: ${{ runner.temp }}
+        env:
+          BASE_SHA: ${{ steps.fixture.outputs.base }}
+          CLEAN: ${{ steps.fixture.outputs.clean }}
+          LEAKY: ${{ steps.fixture.outputs.leaky }}
+          TIP: ${{ steps.fixture.outputs.tip }}
+        run: |
+          zeros=0000000000000000000000000000000000000000
+          annotation="::error file=.env,line=1,title=in commit ${LEAKY:0:7}::KEY has a value"
+          # expect STATUS REPO TEXT: run the action's check in REPO with the
+          # event variables given, and assert its exit status and output.
+          expect() {
+            local status=0
+            (cd "$2" && bash "$GITHUB_WORKSPACE/action/check.sh") >out 2>&1 || status=$?
+            cat out
+            if [ "$status" != "$1" ] || ! grep -qF -- "$3" out; then
+              echo "::error::expected exit $1 and output with: $3"
+              exit 1
+            fi
+          }
+          EVENT_NAME=pull_request BASE=$CLEAN HEAD=$TIP expect 1 fixture "$annotation"
+          EVENT_NAME=pull_request BASE=$BASE_SHA HEAD=$CLEAN expect 0 fixture "--range $BASE_SHA..$CLEAN"
+          EVENT_NAME=push BEFORE=$CLEAN SHA=$TIP expect 1 fixture "$annotation"
+          # A new branch, or a force push whose old commit is gone, checks the tree.
+          EVENT_NAME=push BEFORE=$zeros SHA=$LEAKY expect 1 fixture "--rev $LEAKY"
+          EVENT_NAME=push BEFORE=$zeros SHA=$TIP expect 0 fixture "--rev $TIP"
+          EVENT_NAME=push BEFORE=1234567890123456789012345678901234567890 SHA=$TIP expect 0 fixture "--rev $TIP"
+          EVENT_NAME=workflow_dispatch expect 0 fixture "--rev HEAD"
+          ARGS="check --rev $LEAKY" expect 1 fixture ".env:1: KEY has a value"
+          # A shallow clone is unshallowed to reach the range's base.
+          git clone -q --depth 1 --no-local fixture shallow
+          EVENT_NAME=pull_request BASE=$CLEAN HEAD=$TIP expect 1 shallow "$annotation"

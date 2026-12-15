@@ -1,0 +1,44 @@
+name: dotenv-stripout check
+description: Fail if commits add .env files that hold values, and annotate the keys and lines (never the values).
+author: Harrison Pim
+branding:
+  icon: shield
+  color: green
+
+inputs:
+  version:
+    description: Release to install, e.g. 0.10.0. By default, the version the action is used at (as in @0.10.0), else the latest release.
+    default: ""
+  binary:
+    description: Path to a dotenv-stripout binary to use instead of downloading a release.
+    default: ""
+  args:
+    description: Arguments for dotenv-stripout (split on whitespace), replacing the check of what the event brought in.
+    default: ""
+  working-directory:
+    description: The repository to check.
+    default: .
+
+runs:
+  using: composite
+  steps:
+    - name: Install dotenv-stripout
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        BINARY: ${{ inputs.binary }}
+        ACTION_REF: ${{ github.action_ref }}
+        GH_TOKEN: ${{ github.token }}
+      run: bash "$GITHUB_ACTION_PATH/action/install.sh"
+
+    - name: Check .env files
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        ARGS: ${{ inputs.args }}
+        EVENT_NAME: ${{ github.event_name }}
+        BASE: ${{ github.event.pull_request.base.sha }}
+        HEAD: ${{ github.event.pull_request.head.sha }}
+        BEFORE: ${{ github.event.before }}
+        SHA: ${{ github.sha }}
+      run: bash "$GITHUB_ACTION_PATH/action/check.sh"
