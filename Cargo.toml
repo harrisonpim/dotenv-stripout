@@ -1,6 +1,6 @@
 [package]
 name = "dotenv-stripout"
-version = "0.9.0"
+version = "0.10.0-rc.1"
 edition = "2021"
 rust-version = "1.75"
 description = "A git filter that strips the values from committed .env files"

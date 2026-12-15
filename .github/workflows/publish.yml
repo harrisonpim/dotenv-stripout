@@ -74,8 +74,10 @@ jobs:
         env:
           VERSION: ${{ needs.check-version.outputs.version }}
         run: |
-          test -f "dist/dotenv_stripout-$VERSION.tar.gz"
-          uv build --wheel --out-dir "$RUNNER_TEMP/wheel" "dist/dotenv_stripout-$VERSION.tar.gz"
+          # Named by the Python spelling of the version (0.10.0-rc.1 is 0.10.0rc1).
+          set -- dist/dotenv_stripout-*.tar.gz
+          test $# -eq 1 -a -f "$1"
+          uv build --wheel --out-dir "$RUNNER_TEMP/wheel" "$1"
           venv="$RUNNER_TEMP/smoke"
           uv venv "$venv"
           uv pip install --python "$venv" "$RUNNER_TEMP"/wheel/*.whl
@@ -153,7 +155,12 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          merge-multiple: true # every artifact: sdist and wheel-*
+          name: sdist
+          path: dist/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: wheel-*
+          merge-multiple: true
           path: dist/
       - name: List the files to publish
         run: |
@@ -321,7 +328,10 @@ jobs:
           if npm view "dotenv-stripout@$VERSION" version >/dev/null 2>&1; then
             echo "dotenv-stripout@$VERSION is already published"
           else
-            npm publish ./package --access public # ./ or npm reads a/b as a GitHub repo
+            # A pre-release goes under "next", so "latest" stays on the last release.
+            tag=latest
+            [[ "$VERSION" == *-* ]] && tag=next
+            npm publish ./package --access public --tag "$tag" # ./ or npm reads a/b as a GitHub repo
           fi
 
   homebrew:
