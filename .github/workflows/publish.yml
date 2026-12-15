@@ -299,7 +299,7 @@ jobs:
           pattern: archive-*
           merge-multiple: true
           path: dist/
-      - name: Build the packages
+      - name: Build the package
         env:
           VERSION: ${{ needs.check-version.outputs.version }}
         run: |
@@ -311,25 +311,18 @@ jobs:
               *) tar -xzf "$archive" -C "binaries/$target" ;;
             esac
           done
-          node npm/build.mjs "$VERSION" binaries packages
-      - name: Publish, platform packages first
+          node npm/build.mjs "$VERSION" binaries package
+      - name: Publish
         env:
           VERSION: ${{ needs.check-version.outputs.version }}
         run: |
           npm --version
-          publish() {
-            name=$(node -p "require('./$1/package.json').name")
-            # Already there if this job is re-run.
-            if npm view "$name@$VERSION" version >/dev/null 2>&1; then
-              echo "$name@$VERSION is already published"
-            else
-              npm publish "./$1" --access public # ./ or npm reads a/b as a GitHub repo
-            fi
-          }
-          for dir in packages/*/; do
-            [ "$(basename "$dir")" = dotenv-stripout ] || publish "${dir%/}"
-          done
-          publish packages/dotenv-stripout
+          # Already there if this job is re-run.
+          if npm view "dotenv-stripout@$VERSION" version >/dev/null 2>&1; then
+            echo "dotenv-stripout@$VERSION is already published"
+          else
+            npm publish ./package --access public # ./ or npm reads a/b as a GitHub repo
+          fi
 
   homebrew:
     name: update the Homebrew tap

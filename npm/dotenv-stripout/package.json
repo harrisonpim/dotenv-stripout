@@ -7,20 +7,22 @@
     "type": "git",
     "url": "git+https://github.com/harrisonpim/dotenv-stripout.git"
   },
-  "keywords": ["dotenv", "env", "git", "filter", "secrets"],
+  "keywords": [
+    "dotenv",
+    "env",
+    "git",
+    "filter",
+    "secrets"
+  ],
   "bin": {
     "dotenv-stripout": "bin/dotenv-stripout.js"
   },
-  "files": ["bin"],
+  "files": [
+    "bin",
+    "binaries"
+  ],
   "engines": {
     "node": ">=18"
   },
-  "optionalDependencies": {
-    "@dotenv-stripout/cli-darwin-arm64": "0.0.0",
-    "@dotenv-stripout/cli-darwin-x64": "0.0.0",
-    "@dotenv-stripout/cli-linux-arm64": "0.0.0",
-    "@dotenv-stripout/cli-linux-x64": "0.0.0",
-    "@dotenv-stripout/cli-win32-arm64": "0.0.0",
-    "@dotenv-stripout/cli-win32-x64": "0.0.0"
-  }
+  "preferUnplugged": true
 }

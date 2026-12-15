@@ -6,31 +6,35 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 
-const pkg = `@dotenv-stripout/cli-${process.platform}-${process.arch}`;
+const platform = `${process.platform}-${process.arch}`;
 const exe = process.platform === "win32" ? "dotenv-stripout.exe" : "dotenv-stripout";
 const args = process.argv.slice(2);
 
+function binaryIn(dir) {
+  const binary = path.join(dir, "binaries", platform, exe);
+  return fs.existsSync(binary) ? binary : null;
+}
+
+// pnpm and bun's isolated linker keep this package in a versioned directory,
+// node_modules/.pnpm/dotenv-stripout@<version>/node_modules/dotenv-stripout,
+// but also link it where the path has no version. install records the
+// binary's path in git config, so prefer a link: it survives an upgrade.
 function findBinary() {
-  let binary;
-  try {
-    binary = path.join(path.dirname(require.resolve(`${pkg}/package.json`)), exe);
-  } catch {
-    return null;
+  const here = path.join(__dirname, "..");
+  const store = here.match(/^(.*[\\/]node_modules)[\\/]\.(pnpm|bun)[\\/]/);
+  const links = store
+    ? [path.join(store[1], "dotenv-stripout"), path.join(store[1], `.${store[2]}`, "node_modules", "dotenv-stripout")]
+    : [];
+  for (const dir of links) {
+    const binary = binaryIn(dir);
+    if (binary) return binary;
   }
-  // pnpm (and bun's isolated linker) keep packages in versioned directories,
-  // node_modules/.pnpm/<name>@<version>/node_modules/<name>, but also link each
-  // one at node_modules/.pnpm/node_modules/<name>. install records this path
-  // in git config, so prefer the link: it survives an upgrade.
-  const store = binary.match(/^(.*[\\/]node_modules[\\/]\.(?:pnpm|bun))[\\/]/);
-  const linked = store && path.join(store[1], "node_modules", pkg, exe);
-  return linked && fs.existsSync(linked) ? linked : binary;
+  return binaryIn(here);
 }
 
 const binary = findBinary();
 if (!binary) {
-  console.error(
-    `dotenv-stripout: ${pkg} is not installed, so there is no binary for ${process.platform}-${process.arch} (unsupported platform, or optional dependencies were skipped)`,
-  );
+  console.error(`dotenv-stripout: there is no binary for ${platform}; see https://github.com/harrisonpim/dotenv-stripout#install`);
   // --if-repo is for prepare scripts, which must not fail an install.
   process.exit(args.includes("--if-repo") ? 0 : 3);
 }

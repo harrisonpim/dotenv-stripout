@@ -19,7 +19,7 @@ cargo fmt
 - `tests/scaling.rs` checks that stripping time stays linear in the input size.
 - `tests/cli.rs` and `tests/e2e.rs` run the binary and real git. Tests that run git must use the sandbox in `tests/common/`, which points `HOME`, `XDG_CONFIG_HOME` and `GIT_CONFIG_GLOBAL` at a temporary directory and sets `GIT_CONFIG_NOSYSTEM=1`. They must never touch your real git config.
 - `cargo +nightly fuzz run strip` fuzzes the stripper (needs [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz)).
-- `npm/smoke.sh target/release/dotenv-stripout [npm pnpm yarn bun bun-isolated]` publishes the npm packages to a local registry and checks each package manager installs a working filter, which survives an upgrade. It sandboxes git and the package managers' config and caches.
+- `npm/smoke.sh target/release/dotenv-stripout [npm pnpm yarn bun bun-isolated]` publishes the npm package to a local registry and checks each package manager installs a working filter, which survives an upgrade. It sandboxes git and the package managers' config and caches.
 
 ## Releasing
 

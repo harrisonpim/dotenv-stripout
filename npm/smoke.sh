@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Publishes the npm packages, built around a local binary, to a throwaway
+# Publishes the npm package, built around a local binary, to a throwaway
 # registry, then checks each package manager installs them and records a
 # filter that strips, and keeps stripping after an upgrade.
 #
@@ -15,10 +15,10 @@ v1=1000.0.0
 v2=1000.0.1
 
 case $(uname -s)-$(uname -m) in
-  Linux-x86_64) host=x86_64-unknown-linux-musl platform=linux-x64 ;;
-  Linux-aarch64) host=aarch64-unknown-linux-musl platform=linux-arm64 ;;
-  Darwin-x86_64) host=x86_64-apple-darwin platform=darwin-x64 ;;
-  Darwin-arm64) host=aarch64-apple-darwin platform=darwin-arm64 ;;
+  Linux-x86_64) host=x86_64-unknown-linux-musl ;;
+  Linux-aarch64) host=aarch64-unknown-linux-musl ;;
+  Darwin-x86_64) host=x86_64-apple-darwin ;;
+  Darwin-arm64) host=aarch64-apple-darwin ;;
   *) echo "smoke.sh: unsupported host $(uname -sm)" >&2; exit 1 ;;
 esac
 
@@ -82,25 +82,11 @@ echo "//127.0.0.1:$port/:_authToken=smoke" > "$HOME/.npmrc"
 echo "== building and publishing $v1 and $v2"
 mkdir -p "$sandbox/binaries/$host"
 cp "$binary" "$sandbox/binaries/$host/"
-node "$here/build.mjs" "$v1" "$sandbox/binaries" "$sandbox/only-host" --allow-missing > /dev/null
-[ "$(ls "$sandbox/only-host")" = "$(printf 'cli-%s\ndotenv-stripout' "$platform")" ] ||
-  fail "--allow-missing should build only cli-$platform and the launcher"
 ! node "$here/build.mjs" "$v1" "$sandbox/binaries" "$sandbox/strict" > /dev/null 2>&1 ||
   fail "build.mjs should refuse to build with binaries missing"
-# Placeholders for the other platforms, so the registry looks like the real one.
-for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-apple-darwin \
-  aarch64-apple-darwin x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
-  [ "$target" = "$host" ] && continue
-  exe=dotenv-stripout
-  [[ $target == *windows* ]] && exe=dotenv-stripout.exe
-  mkdir -p "$sandbox/binaries/$target"
-  printf '#!/bin/sh\nexit 1\n' > "$sandbox/binaries/$target/$exe"
-done
 for version in "$v1" "$v2"; do
-  node "$here/build.mjs" "$version" "$sandbox/binaries" "$sandbox/packages-$version" > /dev/null
-  for dir in "$sandbox/packages-$version"/cli-* "$sandbox/packages-$version/dotenv-stripout"; do
-    npm publish --silent --registry "$registry" "$dir"
-  done
+  node "$here/build.mjs" "$version" "$sandbox/binaries" "$sandbox/package-$version" --allow-missing > /dev/null
+  npm publish --silent --registry "$registry" "$sandbox/package-$version"
 done
 
 # $tool is the package manager: $manager, less any -isolated.
@@ -148,9 +134,6 @@ check() {
   fi
   add "$v1"
 
-  installed=$(find node_modules -path '*/@dotenv-stripout/cli-*' -prune -exec basename {} \; | sort -u)
-  [ "$installed" = "cli-$platform" ] || fail "$manager installed: $installed"
-
   run install --if-repo || fail "$manager: install --if-repo outside a repository exited $?"
   [ -z "$(git config --global filter.dotenvstripout.clean)" ] || fail "--if-repo installed globally"
 
@@ -165,7 +148,7 @@ check() {
 
   add "$v2"
   [ -x "$recorded" ] || fail "$manager: the recorded path is gone after the upgrade"
-  upgraded=$(node -p 'require(process.argv[1]).version' "$(dirname "$recorded")/package.json")
+  upgraded=$(node -p 'require(process.argv[1]).version' "$(dirname "$recorded")/../../package.json")
   [ "$upgraded" = "$v2" ] || fail "$manager: the recorded path is still $upgraded"
   printf 'API_KEY=supersecret\nTOKEN=hunter2\n' > .env
   expect_staged "$(printf 'API_KEY=\nTOKEN=')"
@@ -175,13 +158,12 @@ for manager in "${managers[@]}"; do
   (check "$manager")
 done
 
-echo "== npm without optional dependencies"
-new_project no-optional
-npm install --silent --omit=optional "dotenv-stripout@$v1"
+echo "== a platform with no binary"
+node "$here/build.mjs" "$v1" "$sandbox/none" "$sandbox/no-binaries" --allow-missing > /dev/null
 status=0
-npm exec --no -- dotenv-stripout --version 2> /dev/null || status=$?
-[ "$status" = 3 ] || fail "with no platform package, the launcher exited $status, not 3"
-npm exec --no -- dotenv-stripout install --if-repo 2> /dev/null ||
-  fail "with no platform package, install --if-repo should exit 0"
+node "$sandbox/no-binaries/bin/dotenv-stripout.js" --version 2> /dev/null || status=$?
+[ "$status" = 3 ] || fail "with no binary, the launcher exited $status, not 3"
+node "$sandbox/no-binaries/bin/dotenv-stripout.js" install --if-repo 2> /dev/null ||
+  fail "with no binary, install --if-repo should exit 0"
 
 echo "all passed: ${managers[*]}"
