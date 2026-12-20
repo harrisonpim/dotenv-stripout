@@ -65,7 +65,7 @@ A filter only runs on machines where it is installed. For a team:
            with:
              fetch-depth: 0
              persist-credentials: false
-         - uses: harrisonpim/dotenv-stripout@0.11.0
+         - uses: harrisonpim/dotenv-stripout@0.12.0
    ```
 
    It downloads the release binary and verifies its checksum and build attestation. Elsewhere, `dotenv-stripout check --range origin/main..HEAD` checks every commit a branch adds.
