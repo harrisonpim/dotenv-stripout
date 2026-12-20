@@ -597,15 +597,17 @@ fn uninstall_reports_an_unreadable_other_attributes_file() {
 fn missing_filter_program_makes_git_add_fail() {
     let sandbox = Sandbox::new();
     let launcher = binary_in(sandbox.root.join("vanishing"));
-    for (name, extra, message) in [
+    for (name, message) in [
         // sh says why it can't run it, in words that differ by platform.
-        ("restore", None, "dotenv-stripout filter-process: "),
-        ("clean-only", Some("--no-restore"), "clean filter 'dotenvstripout' failed"),
+        ("process", "dotenv-stripout filter-process: "),
+        // As a 0.10 install leaves it, with only the clean command.
+        ("clean-only", "clean filter 'dotenvstripout' failed"),
     ] {
         let repo = sandbox.init_repo(name);
-        let mut args = vec!["--command", launcher.to_str().unwrap()];
-        args.extend(extra);
-        install(&sandbox, &repo, &args).assert_exit(0);
+        install(&sandbox, &repo, &["--command", launcher.to_str().unwrap()]).assert_exit(0);
+        if name == "clean-only" {
+            sandbox.git(&repo, &["config", "--unset", "filter.dotenvstripout.process"]).ok();
+        }
         fs::rename(&launcher, sandbox.root.join("gone")).unwrap();
         write(&repo.join(".env"), DOTENV);
         let proc = sandbox.git(&repo, &["add", ".env"]).run();
@@ -928,8 +930,8 @@ fn status_exit_codes() {
     let proc = sandbox.cli(&repo, &["status"]).ok();
     assert_has(&proc.out(), "filter process: dotenv-stripout filter-process  (local config");
     assert_has(&proc.out(), "restore: on (values saved in .git");
-    install(&sandbox, &repo, &["--portable", "--no-restore"]).assert_exit(0);
-    sandbox.git(&repo, &["config", "filter.dotenvstripout.process"]).run().assert_exit(1);
+    // A 0.10 install has no process.
+    sandbox.git(&repo, &["config", "--unset", "filter.dotenvstripout.process"]).ok();
     let proc = sandbox.cli(&repo, &["status"]).ok();
     assert_has(&proc.out(), "filter command: dotenv-stripout  (local config");
     assert_has(&proc.out(), "restore: off");
@@ -938,7 +940,10 @@ fn status_exit_codes() {
 #[test]
 fn status_reports_a_local_command_shadowing_the_global_one() {
     let sandbox = Sandbox::new();
-    install(&sandbox, &sandbox.root, &["--global", "--portable", "--no-restore"]).assert_exit(0);
+    install(&sandbox, &sandbox.root, &["--global", "--portable"]).assert_exit(0);
+    sandbox
+        .git(&sandbox.root, &["config", "--global", "--unset", "filter.dotenvstripout.process"])
+        .ok();
     let repo = sandbox.init_repo("repo");
     sandbox.git(&repo, &["config", "filter.dotenvstripout.clean", "cat"]).ok();
     let proc = sandbox.cli(&repo, &["status"]).run();

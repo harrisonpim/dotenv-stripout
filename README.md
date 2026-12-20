@@ -56,7 +56,7 @@ A filter only runs on machines where it is installed. For a team:
    # .pre-commit-config.yaml
    repos:
      - repo: https://github.com/harrisonpim/dotenv-stripout-pre-commit
-       rev: 0.10.0
+       rev: 0.11.0
        hooks:
          - id: dotenv-stripout
    ```
@@ -77,7 +77,7 @@ A filter only runs on machines where it is installed. For a team:
            with:
              fetch-depth: 0
              persist-credentials: false
-         - uses: harrisonpim/dotenv-stripout@0.10.0
+         - uses: harrisonpim/dotenv-stripout@0.11.0
    ```
 
    It downloads the release binary and verifies its checksum and build attestation. Elsewhere, `dotenv-stripout check --range origin/main..HEAD` checks every commit a branch adds.
@@ -99,9 +99,9 @@ The filter applies to `*.env` and `*.env.*`, but not to templates (`.env.example
 
 ## Caveats
 
-- **Git can overwrite your local values.** Checkout, pull, stash, `reset --hard` and `restore` write the committed version, which has no values. Keep real values somewhere else too, or put them in a gitignored `.env.local` if your framework supports one.
+- **Your values are also kept in `.git/dotenv-stripout/`.** A pull, checkout, stash or merge writes the committed version, which has no values, and dotenv-stripout puts yours back from the copy it saved when git last read the file. Anything that copies the whole folder, such as a Docker build without `.git` in `.dockerignore`, copies them too. Delete that folder to forget them.
 - **Prose comments are committed as they are.** Don't put secrets in them.
-- **Some clients skip filters,** including tools built on libgit2 or JGit, and web uploads. `check` in a hook and in CI catches those cases.
+- **Some clients skip filters,** including tools built on libgit2 or JGit, and web uploads. `check` in a hook and in CI catches those cases. JGit strips, but doesn't put values back.
 - **History is not cleaned.** If a value was already committed, rotate it.
 
 ## Commands

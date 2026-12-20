@@ -392,8 +392,6 @@ pub struct InstallOptions {
     pub scope: Option<Scope>,
     pub portable: bool,
     pub command: Option<String>,
-    /// Define the filter process, which saves and puts back values.
-    pub restore: bool,
     pub if_repo: bool,
     pub dry_run: bool,
 }
@@ -425,24 +423,22 @@ pub fn install(options: &InstallOptions) -> Result<(), Error> {
     let cwd = repo.map(|r| r.toplevel.as_path());
     let before = read_section(flag, cwd)?;
     let process = format!("{recorded} {PROCESS_ARGUMENT}");
-    let mut desired = vec![("clean", recorded.as_str()), ("smudge", "cat"), ("required", "true")];
-    if options.restore {
-        desired.push(("process", &process));
-    }
+    let desired = [
+        ("clean", recorded.as_str()),
+        ("smudge", "cat"),
+        ("required", "true"),
+        ("process", &process),
+    ];
     let config_changes: Vec<(&str, &str)> =
         desired.into_iter().filter(|(k, v)| values(&before, k) != [v.to_string()]).collect();
-    let removals: Vec<&str> = ["process"]
-        .into_iter()
-        .filter(|k| !options.restore && !values(&before, k).is_empty())
-        .collect();
     let change = write.filter(|w| w.old.as_deref() != Some(w.new.as_slice()));
 
     if options.dry_run {
-        preview(repo, scope, driver_only, &config_changes, &removals, change.as_ref())?;
+        preview(repo, scope, driver_only, &config_changes, change.as_ref())?;
         return Ok(());
     }
 
-    apply(flag, cwd, &before, &config_changes, &removals, change.as_ref())?;
+    apply(flag, cwd, &before, &config_changes, change.as_ref())?;
     let problem = match repo {
         Some(repo) if scope != Scope::Global => {
             let at = At::dir(&repo.toplevel);
@@ -464,7 +460,7 @@ pub fn install(options: &InstallOptions) -> Result<(), Error> {
         )));
     }
 
-    if !config_changes.is_empty() || !removals.is_empty() || change.is_some() {
+    if !config_changes.is_empty() || change.is_some() {
         emit_out(&format!("installed dotenv-stripout {}", scope.describe(driver_only)));
         if let Some(change) = &change {
             emit_out(&format!("  attributes: {}", change.path.display()));
@@ -474,11 +470,7 @@ pub fn install(options: &InstallOptions) -> Result<(), Error> {
     }
     emit_out(&format!("  filter command: {recorded}"));
     emit_out("  self-test passed: K=v is committed as K=");
-    if !options.restore {
-        emit_out(
-            "  restore: off (--no-restore): git writes the committed template over your .env files",
-        );
-    } else if let Some(repo) = repo.filter(|_| scope != Scope::Global) {
+    if let Some(repo) = repo.filter(|_| scope != Scope::Global) {
         let store = Store::find(&repo.toplevel)?;
         emit_out(&format!(
             "  restore: on: your .env files are saved in {} when staged, and your values put back when git checks them out",
@@ -503,21 +495,17 @@ fn preview(
     scope: Scope,
     driver_only: bool,
     config_changes: &[(&str, &str)],
-    removals: &[&str],
     change: Option<&FileWrite>,
 ) -> Result<(), Error> {
     let place = if scope == Scope::Global { "global" } else { "local" };
     for (key, value) in config_changes {
         emit_out(&format!("would set {}.{key} = {value} ({place} config)", git::SECTION));
     }
-    for key in removals {
-        emit_out(&format!("would unset {}.{key} ({place} config)", git::SECTION));
-    }
     if let Some(change) = change {
         let verb = if change.old.is_some() { "update" } else { "create" };
         emit_out(&format!("would {verb} {} with the dotenv-stripout block", change.path.display()));
     }
-    if config_changes.is_empty() && removals.is_empty() && change.is_none() {
+    if config_changes.is_empty() && change.is_none() {
         emit_out(&format!("already installed {}: nothing to change", scope.describe(driver_only)));
     }
     if let Some(repo) = repo {
@@ -558,17 +546,12 @@ fn apply(
     cwd: Option<&Path>,
     before: &Section,
     config_changes: &[(&str, &str)],
-    removals: &[&str],
     change: Option<&FileWrite>,
 ) -> Result<(), Error> {
     let written = (|| -> Result<(), Error> {
         for (key, value) in config_changes {
             let name = format!("{}.{key}", git::SECTION);
             git::run(&["config", flag, "--replace-all", &name, value], At::maybe(cwd), None)?;
-        }
-        for key in removals {
-            let name = format!("{}.{key}", git::SECTION);
-            git::run(&["config", flag, "--unset-all", &name], At::maybe(cwd), None)?;
         }
         if let Some(change) = change {
             atomic_write(&change.path, &change.new)

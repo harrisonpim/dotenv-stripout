@@ -1,17 +1,16 @@
 //! status: is the filter effectively installed?
 
 use std::env;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::attributes::{has_block, read_file, realpath};
-use crate::check::{self, display_path, Attributes};
+use crate::check::{self, Attributes};
 use crate::git::{self, At, Outside, Repo};
 use crate::install::{
     is_executable, needs_quoting, probe, probe_checkout, which, PROCESS_ARGUMENT,
 };
-use crate::store::{self, Store};
+use crate::store::Store;
 use crate::{emit_err, emit_out, warn, Error};
 
 pub struct Diagnosis {
@@ -312,47 +311,17 @@ fn diagnose_in(cwd: &Path, at: At, repo: Option<&Repo>, report: &mut Report) -> 
     Ok(())
 }
 
-/// Where values are saved, and which files have values not saved yet.
+/// Where values are saved.
 fn report_restore(repo: Option<&Repo>, report: &mut Report) -> Result<(), Error> {
-    let Some(repo) = repo else {
-        report
-            .lines
-            .push("restore: on (each repository saves values in .git/dotenv-stripout/)".into());
-        return Ok(());
+    let line = match repo {
+        Some(repo) => {
+            let store = Store::find(&repo.toplevel)?;
+            format!("restore: on (values saved in {})", store.shown(store.dir()))
+        }
+        None => "restore: on (each repository saves values in .git/dotenv-stripout/)".into(),
     };
-    let store = Store::find(&repo.toplevel)?;
-    report.lines.push(format!("restore: on (values saved in {})", store.shown(store.dir())));
-    let unsaved = unsaved_files(repo, &store)?;
-    if !unsaved.is_empty() {
-        let paths: Vec<String> =
-            unsaved.iter().map(|p| format!("\n    {}", display_path(p))).collect();
-        report.warnings.push(format!(
-            "these files have changes that are not saved yet, so a pull or checkout could undo them; run `git add` on them to save them (it stages no values):{}",
-            paths.concat()
-        ));
-    }
+    report.lines.push(line);
     Ok(())
-}
-
-/// Tracked .env files with values that differ from their saved copy. git
-/// saves a file only when it runs the filter on it, and `git status` doesn't.
-fn unsaved_files(repo: &Repo, store: &Store) -> Result<Vec<Vec<u8>>, Error> {
-    let top = &repo.toplevel;
-    let pathspecs: Vec<String> = check::ENV_PATHSPECS.iter().map(|s| s.to_string()).collect();
-    let paths: Vec<Vec<u8>> = check::list_index(top, &pathspecs)?
-        .into_iter()
-        .filter(|e| e.stage == 0 && check::REGULAR_MODES.contains(&e.mode.as_str()))
-        .map(|e| e.path)
-        .collect();
-    let attributes = git::check_attr(&paths, At::dir(top), &[])?;
-    Ok(paths
-        .into_iter()
-        .filter(|path| attributes.get(path).map(String::as_str) == Some(git::DRIVER))
-        .filter(|path| {
-            let Ok(file) = fs::read(top.join(git::os_path(path))) else { return false };
-            store::values(&file) > 0 && store.load(path).ok().flatten().as_deref() != Some(&file)
-        })
-        .collect())
 }
 
 fn normcase(path: &Path) -> String {
