@@ -136,8 +136,15 @@ impl Filter {
             }
         };
         let restored = restore(&blob, &saved);
+        let path = display_path(pathname);
+        if !restored.new_keys.is_empty() {
+            let (keys, verb) = match restored.new_keys.len() {
+                1 => ("new key", "has"),
+                _ => ("new keys", "have"),
+            };
+            say(&format!("{path}: {keys} {} {verb} no value yet", restored.new_keys.join(", ")));
+        }
         if restored.skipped > 0 {
-            let path = display_path(pathname);
             let count = match restored.skipped {
                 1 => "1 saved value".to_string(),
                 n => format!("{n} saved values"),
