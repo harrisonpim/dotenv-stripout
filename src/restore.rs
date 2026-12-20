@@ -7,23 +7,25 @@
 //! let restored = restore(b"API_KEY=\nNEW_VAR=\n", b"API_KEY=bob\n");
 //! assert_eq!(restored.output, b"API_KEY=bob\nNEW_VAR=\n");
 //! assert_eq!(restored.skipped, 0);
+//! assert_eq!(restored.new_keys, ["NEW_VAR"]);
 //! ```
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::strip::{trace, Slot, Traced};
 
-/// The file to write, and how many saved values could not be put back.
+/// The file to write, how many saved values could not be put back, and the
+/// keys the blob has that the saved file never had, which are still empty.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Restored {
     pub output: Vec<u8>,
     pub skipped: usize,
+    pub new_keys: Vec<String>,
 }
 
 /// How many bytes a failed merge may strip while retrying one value at a
-/// time, and how many the search for anchors may compare: enough for any
-/// real file, and it keeps a hostile one linear.
+/// time: enough for any real file, and it keeps a hostile one linear.
 const BUDGET: usize = 16 << 20;
 
 /// Fill the values in `blob`, a stripped file, from `saved`, the same file as
@@ -31,20 +33,22 @@ const BUDGET: usize = 16 << 20;
 /// `blob` strips to: git sees no change, and nothing new can reach a commit.
 ///
 /// Values go back only into a fully stripped blob, and only into an empty
-/// assignment with the same key, so a committed file cannot steer them. The
-/// conflict markers of a merge are the one thing a blob may hold besides:
-/// they go back where they were.
+/// assignment with the same key, so a committed file cannot steer them.
+/// Removed text with no key (a stray line, an unnamed key block) goes back
+/// only when the blob is unchanged. The conflict markers of a merge are the
+/// one thing a blob may hold besides: they go back where they were.
 pub fn restore(blob: &[u8], saved: &[u8]) -> Restored {
     let traced = trace(saved);
     if traced.result.output == blob {
-        return Restored { output: saved.to_vec(), skipped: 0 };
+        return Restored { output: saved.to_vec(), skipped: 0, new_keys: Vec::new() };
     }
     let total = traced.cuts.len();
     let (body, markers) = set_aside_conflict_markers(blob);
     let target = trace(&body);
-    if total == 0 || target.result.output != *body {
-        return Restored { output: blob.to_vec(), skipped: total };
+    if target.result.output != *body {
+        return Restored { output: blob.to_vec(), skipped: total, new_keys: Vec::new() };
     }
+    let new_keys = new_keys(&body, &traced.slots, &target.slots);
     let inserts = placements(&body, saved, &traced, &target.slots);
     let want = if markers.is_empty() {
         Cow::Borrowed(blob)
@@ -54,7 +58,20 @@ pub fn restore(blob: &[u8], saved: &[u8]) -> Restored {
     let kept = verified(&Spliced { body: &body, markers: &markers, want: &want }, inserts);
     let skipped = total - kept.len();
     let output = splice(&body, &[markers, kept].concat());
-    Restored { output, skipped }
+    Restored { output, skipped, new_keys }
+}
+
+/// Live keys with an empty value in the blob that the saved file never had
+/// live, each once, in blob order.
+fn new_keys(blob: &[u8], saved: &[Slot], targets: &[Slot]) -> Vec<String> {
+    let mut seen: HashSet<&str> =
+        saved.iter().filter(|slot| !slot.commented).map(|slot| slot.key.as_str()).collect();
+    targets
+        .iter()
+        .filter(|slot| !slot.commented && is_empty_value(blob, slot.at))
+        .filter(|slot| seen.insert(&slot.key))
+        .map(|slot| slot.key.clone())
+        .collect()
 }
 
 /// `blob` without the lines git writes around a merge conflict, and those
@@ -95,8 +112,8 @@ struct Insert<'a> {
     bytes: &'a [u8],
 }
 
-/// Where each saved cut goes in the blob, in saved order. Cuts with no place
-/// are left out.
+/// Where each saved value goes in the blob, in saved order: the empty slot
+/// with the same identity. Values with no such slot are left out.
 fn placements<'a>(
     blob: &[u8],
     saved: &'a [u8],
@@ -109,20 +126,10 @@ fn placements<'a>(
             empty.insert(id, slot.at);
         }
     }
-    let mut keyed = vec![None; traced.cuts.len()];
-    for (id, slot) in numbered(&traced.slots) {
-        if let Some(cut) = slot.cut {
-            keyed[cut] = Some(empty.get(&id).copied());
-        }
-    }
-    let mut anchors = Anchors::new(blob, &traced.result.output);
-    traced
-        .cuts
-        .iter()
-        .zip(keyed)
-        .filter_map(|(cut, keyed)| {
-            let at = keyed.unwrap_or_else(|| anchors.place(cut.at))?;
-            Some(Insert { at, bytes: &saved[cut.removed.clone()] })
+    numbered(&traced.slots)
+        .filter_map(|(id, slot)| {
+            let cut = &traced.cuts[slot.cut?];
+            Some(Insert { at: *empty.get(&id)?, bytes: &saved[cut.removed.clone()] })
         })
         .collect()
 }
@@ -142,73 +149,6 @@ fn numbered(slots: &[Slot]) -> impl Iterator<Item = ((&str, bool, usize), &Slot)
 fn is_empty_value(blob: &[u8], at: usize) -> bool {
     blob.get(at..)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"\n") || rest.starts_with(b"\r\n"))
-}
-
-/// Where removed spans with no key go: after the text that came before one
-/// in its line (or the whole line before, if it started a line), when that
-/// text starts exactly one line of the blob.
-struct Anchors<'a> {
-    blob: &'a [u8],
-    output: &'a [u8],
-    /// Where each line of the saved file's output starts.
-    output_lines: Vec<usize>,
-    /// Where each line of the blob starts.
-    blob_lines: Vec<usize>,
-    /// Each whole blob line (with its LF) and where it starts, if only once.
-    unique: HashMap<&'a [u8], Option<usize>>,
-    budget: usize,
-}
-
-impl<'a> Anchors<'a> {
-    fn new(blob: &'a [u8], output: &'a [u8]) -> Self {
-        let blob_lines = line_starts(blob);
-        let mut unique = HashMap::new();
-        for (i, &start) in blob_lines.iter().enumerate() {
-            let Some(&next) = blob_lines.get(i + 1) else { break };
-            unique
-                .entry(&blob[start..next])
-                .and_modify(|found| *found = None)
-                .or_insert(Some(start));
-        }
-        Anchors {
-            blob,
-            output,
-            output_lines: line_starts(output),
-            blob_lines,
-            unique,
-            budget: BUDGET,
-        }
-    }
-
-    fn place(&mut self, at: usize) -> Option<usize> {
-        if at == 0 {
-            return Some(0);
-        }
-        // The last line start before `at`: the span's own line if it starts
-        // mid-line, else the whole line before it.
-        let start = self.output_lines[self.output_lines.partition_point(|&s| s < at) - 1];
-        let anchor = &self.output[start..at];
-        if anchor.ends_with(b"\n") {
-            return self.unique.get(anchor).copied().flatten().map(|found| found + anchor.len());
-        }
-        let mut found = None;
-        for &line in &self.blob_lines {
-            self.budget = self.budget.checked_sub(anchor.len())?;
-            if self.blob[line..].starts_with(anchor) {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(line + anchor.len());
-            }
-        }
-        found
-    }
-}
-
-/// Where each line starts: 0 and after every LF.
-fn line_starts(data: &[u8]) -> Vec<usize> {
-    let after_lf = data.iter().enumerate().filter_map(|(i, &c)| (c == b'\n').then_some(i + 1));
-    std::iter::once(0).chain(after_lf).collect()
 }
 
 /// The blob as restore rebuilds it: the body, its conflict markers put back
@@ -327,17 +267,25 @@ mod tests {
     }
 
     #[test]
-    fn lines_without_keys_go_back_after_a_unique_anchor() {
+    fn lines_without_keys_go_back_only_into_the_same_version() {
         let saved = b"A=1\njunk line\nB=2\n";
-        assert_eq!(restored(b"A=\nB=\nC=\n", saved), ("A=1\njunk line\nB=2\nC=\n".into(), 0));
-        // `A=` starts two lines of the blob: nowhere to put the junk.
-        assert_eq!(restored(b"A=\nA=\nC=\n", saved).1, 2);
+        assert_eq!(restore(&strip(saved).output, saved).output, saved);
+        assert_eq!(restored(b"A=\nB=\nC=\n", saved), ("A=1\nB=2\nC=\n".into(), 1));
+    }
+
+    #[test]
+    fn new_keys_are_the_empty_live_ones_the_saved_file_lacked() {
+        let restored = restore(b"A=\nNEW=\n# OLD=\nNEW=\n", b"A=1\n");
+        assert_eq!(restored.new_keys, ["NEW"]);
+        assert!(restore(b"A=\n", b"A=1\n").new_keys.is_empty(), "same version");
+        assert!(restore(b"A=\nEVIL=$(x)\nN=\n", b"A=1\n").new_keys.is_empty(), "unstripped");
     }
 
     #[test]
     fn nothing_goes_into_a_blob_that_was_not_stripped() {
         let blob = b"API_KEY=\nEVIL=$(curl x)\n";
-        assert_eq!(restore(blob, b"API_KEY=bob\n"), Restored { output: blob.to_vec(), skipped: 1 });
+        let restored = restore(blob, b"API_KEY=bob\n");
+        assert_eq!((restored.output, restored.skipped), (blob.to_vec(), 1));
     }
 
     #[test]

@@ -159,8 +159,7 @@ const RESTORE: &[(&str, &[u8], &[u8])] = &[
     ("duplicate_keys", b"A=1\n", b"A=\n"),
     ("moved_keys", b"A=1\nB=2\n", b"B=\nA=\n"),
     ("missing_keys", b"A=1\n", b"B=\n"),
-    ("repeated_anchors", b"A=1\njunk\n", b"A=\n"),
-    ("mid_line_anchors", b"# c\rjunk=\"\n", b"# c\n"),
+    ("key_less_lines", b"A=1\njunk\n", b"A=\n"),
     ("unclosed_quotes", b"A=\"x\n", b"A=\nB=\n"),
     (
         "conflict_markers",

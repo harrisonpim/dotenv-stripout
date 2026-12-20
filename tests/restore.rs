@@ -94,7 +94,9 @@ fn alice_and_bob() {
 
     // 3 and 4. Alice adds a key; Bob's pull keeps his value.
     team.alice_pushes("API_KEY=alice-secret\nNEW_VAR=x-secret\n");
-    team.pull(bob).assert_exit(0);
+    let pulled = team.pull(bob);
+    pulled.assert_exit(0);
+    assert_has(&pulled.err(), ".env: new key NEW_VAR has no value yet");
     assert_eq!(env(bob), "API_KEY=bob-secret\nNEW_VAR=\n");
     team.assert_clean(bob);
 
@@ -128,6 +130,7 @@ fn alice_and_bob() {
     let pulled = team.pull(bob);
     pulled.assert_exit(0);
     assert_has(&pulled.err(), "couldn't put back 1 saved value; your previous file is at .git");
+    assert_has(&pulled.err(), ".env: new key SERVICE_KEY has no value yet");
     assert_eq!(env(bob), "SERVICE_KEY=\nNEW_VAR=bob-new-secret\nTHIRD=\n");
     assert_eq!(
         String::from_utf8(read(&bob.join(".git/dotenv-stripout/previous/.env"))).unwrap(),

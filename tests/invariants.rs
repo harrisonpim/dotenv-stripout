@@ -524,7 +524,7 @@ fn keep_document() -> impl Strategy<Value = (Bytes, Vec<Bytes>)> {
 /// A saved file of unique `KEY=value` lines; a template edited from it, with
 /// keys reordered, removed and added; the template with the saved values put
 /// back; and how many saved values have nowhere to go.
-fn edited_template() -> impl Strategy<Value = (Bytes, Bytes, Bytes, usize)> {
+fn edited_template() -> impl Strategy<Value = (Bytes, Bytes, Bytes, usize, Vec<String>)> {
     (1..=8usize)
         .prop_flat_map(|count| {
             let pairs: Vec<_> = (0..count)
@@ -537,6 +537,7 @@ fn edited_template() -> impl Strategy<Value = (Bytes, Bytes, Bytes, usize)> {
             let line = |key: &[u8], value: &[u8]| cat(&[key, b"=", value, &newline]);
             let saved: Bytes = pairs.iter().flat_map(|(key, value)| line(key, value)).collect();
             let (mut template, mut expected, mut skipped) = (Vec::new(), Vec::new(), 0);
+            let mut new_keys = Vec::new();
             for (n, &i) in order.iter().enumerate() {
                 let (key, value) = &pairs[i];
                 if keep[i] {
@@ -550,9 +551,10 @@ fn edited_template() -> impl Strategy<Value = (Bytes, Bytes, Bytes, usize)> {
                     let new = format!("new_{n}");
                     template.extend(line(new.as_bytes(), b""));
                     expected.extend(line(new.as_bytes(), b""));
+                    new_keys.push(new);
                 }
             }
-            (saved, template, expected, skipped)
+            (saved, template, expected, skipped, new_keys)
         })
 }
 
@@ -729,9 +731,10 @@ proptest! {
 
     /// Reordered, removed and added keys: each value goes back to its own key.
     #[test]
-    fn values_follow_their_keys((saved, template, expected, skipped) in edited_template()) {
+    fn values_follow_their_keys((saved, template, expected, skipped, new_keys) in edited_template()) {
         let restored = restore(&template, &saved);
         prop_assert_eq!(restored.output.escape_ascii().to_string(), expected.escape_ascii().to_string());
         prop_assert_eq!(restored.skipped, skipped);
+        prop_assert_eq!(restored.new_keys, new_keys);
     }
 }
