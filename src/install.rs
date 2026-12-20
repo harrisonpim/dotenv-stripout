@@ -12,13 +12,16 @@ use crate::attributes::{
 use crate::check::{self, display_path};
 use crate::git::{self, At, Outside, Repo};
 use crate::status::shown;
+use crate::store::Store;
 use crate::{emit_err, emit_out, warn, Error};
 
 pub const BARE_COMMAND: &str = "dotenv-stripout";
 /// Set by the npm launcher to this binary's path inside node_modules, one that
 /// stays valid across upgrades, so git runs the binary rather than node.
 const SELF_VAR: &str = "DOTENV_STRIPOUT_SELF";
-const DRIVER_KEYS: &[&str] = &["clean", "smudge", "required"];
+const DRIVER_KEYS: &[&str] = &["clean", "smudge", "required", "process"];
+/// Appended to the recorded command for `filter.dotenvstripout.process`.
+pub const PROCESS_ARGUMENT: &str = "filter-process";
 // git runs a filter command through sh if it holds any of these
 // (run-command.c); otherwise it execs it directly.
 const GIT_SHELL_META: &str = "|&;<>()$`\\\"' \t\n*?[#~=%";
@@ -273,6 +276,27 @@ pub fn probe(at: At) -> Result<Option<String>, Error> {
     Ok(Some("the filter's output was not the stripped probe".into()))
 }
 
+/// None if git checks the probe file out through the filter unchanged, else
+/// what went wrong. Needs a repository, for the probe's blob.
+pub fn probe_checkout(at: At) -> Result<Option<String>, Error> {
+    let args = ["hash-object", "-w", "--no-filters", "--stdin"];
+    let written = git::try_run(&args, at, Some(b"K=\n"))?;
+    if !written.status.success() {
+        return Ok(Some(git::describe_failure(&args, &written)));
+    }
+    let sha = git::decode(trim(&written.stdout));
+    let path = format!("--path={}", git::PROBE_PATH);
+    let shown = git::try_run(&["cat-file", "--filters", &path, &sha], at, None)?;
+    if !shown.status.success() {
+        let message = git::decode(&shown.stderr).trim().to_string();
+        return Ok(Some(format!("git could not check a file out through the filter ({message})")));
+    }
+    if shown.stdout != b"K=\n" {
+        return Ok(Some("checking out the probe file did not give it back unchanged".into()));
+    }
+    Ok(None)
+}
+
 fn probe_outside() -> Result<Option<String>, Error> {
     let outside = Outside::new()?;
     probe(outside.at())
@@ -368,6 +392,8 @@ pub struct InstallOptions {
     pub scope: Option<Scope>,
     pub portable: bool,
     pub command: Option<String>,
+    /// Define the filter process, which saves and puts back values.
+    pub restore: bool,
     pub if_repo: bool,
     pub dry_run: bool,
 }
@@ -398,19 +424,33 @@ pub fn install(options: &InstallOptions) -> Result<(), Error> {
     let flag = scope.config_flag();
     let cwd = repo.map(|r| r.toplevel.as_path());
     let before = read_section(flag, cwd)?;
-    let desired = [("clean", recorded.as_str()), ("smudge", "cat"), ("required", "true")];
+    let process = format!("{recorded} {PROCESS_ARGUMENT}");
+    let mut desired = vec![("clean", recorded.as_str()), ("smudge", "cat"), ("required", "true")];
+    if options.restore {
+        desired.push(("process", &process));
+    }
     let config_changes: Vec<(&str, &str)> =
         desired.into_iter().filter(|(k, v)| values(&before, k) != [v.to_string()]).collect();
+    let removals: Vec<&str> = ["process"]
+        .into_iter()
+        .filter(|k| !options.restore && !values(&before, k).is_empty())
+        .collect();
     let change = write.filter(|w| w.old.as_deref() != Some(w.new.as_slice()));
 
     if options.dry_run {
-        preview(repo, scope, driver_only, &config_changes, change.as_ref())?;
+        preview(repo, scope, driver_only, &config_changes, &removals, change.as_ref())?;
         return Ok(());
     }
 
-    apply(flag, cwd, &before, &config_changes, change.as_ref())?;
+    apply(flag, cwd, &before, &config_changes, &removals, change.as_ref())?;
     let problem = match repo {
-        Some(repo) if scope != Scope::Global => probe(At::dir(&repo.toplevel))?,
+        Some(repo) if scope != Scope::Global => {
+            let at = At::dir(&repo.toplevel);
+            match probe(at)? {
+                None => probe_checkout(at)?,
+                problem => problem,
+            }
+        }
         _ => probe_outside()?,
     };
     if let Some(problem) = problem {
@@ -424,7 +464,7 @@ pub fn install(options: &InstallOptions) -> Result<(), Error> {
         )));
     }
 
-    if !config_changes.is_empty() || change.is_some() {
+    if !config_changes.is_empty() || !removals.is_empty() || change.is_some() {
         emit_out(&format!("installed dotenv-stripout {}", scope.describe(driver_only)));
         if let Some(change) = &change {
             emit_out(&format!("  attributes: {}", change.path.display()));
@@ -434,6 +474,19 @@ pub fn install(options: &InstallOptions) -> Result<(), Error> {
     }
     emit_out(&format!("  filter command: {recorded}"));
     emit_out("  self-test passed: K=v is committed as K=");
+    if !options.restore {
+        emit_out(
+            "  restore: off (--no-restore): git writes the committed template over your .env files",
+        );
+    } else if let Some(repo) = repo.filter(|_| scope != Scope::Global) {
+        let store = Store::find(&repo.toplevel)?;
+        emit_out(&format!(
+            "  restore: on: your .env files are saved in {} when staged, and your values put back when git checks them out",
+            store.shown(store.dir())
+        ));
+    } else {
+        emit_out("  restore: on: each repository saves your .env files in .git/dotenv-stripout/ when staged, and puts your values back when git checks them out");
+    }
 
     if scope == Scope::Global {
         global_notes(repo, &recorded, options.command.is_none() && !options.portable)?;
@@ -450,17 +503,21 @@ fn preview(
     scope: Scope,
     driver_only: bool,
     config_changes: &[(&str, &str)],
+    removals: &[&str],
     change: Option<&FileWrite>,
 ) -> Result<(), Error> {
     let place = if scope == Scope::Global { "global" } else { "local" };
     for (key, value) in config_changes {
         emit_out(&format!("would set {}.{key} = {value} ({place} config)", git::SECTION));
     }
+    for key in removals {
+        emit_out(&format!("would unset {}.{key} ({place} config)", git::SECTION));
+    }
     if let Some(change) = change {
         let verb = if change.old.is_some() { "update" } else { "create" };
         emit_out(&format!("would {verb} {} with the dotenv-stripout block", change.path.display()));
     }
-    if config_changes.is_empty() && change.is_none() {
+    if config_changes.is_empty() && removals.is_empty() && change.is_none() {
         emit_out(&format!("already installed {}: nothing to change", scope.describe(driver_only)));
     }
     if let Some(repo) = repo {
@@ -501,12 +558,17 @@ fn apply(
     cwd: Option<&Path>,
     before: &Section,
     config_changes: &[(&str, &str)],
+    removals: &[&str],
     change: Option<&FileWrite>,
 ) -> Result<(), Error> {
     let written = (|| -> Result<(), Error> {
         for (key, value) in config_changes {
             let name = format!("{}.{key}", git::SECTION);
             git::run(&["config", flag, "--replace-all", &name, value], At::maybe(cwd), None)?;
+        }
+        for key in removals {
+            let name = format!("{}.{key}", git::SECTION);
+            git::run(&["config", flag, "--unset-all", &name], At::maybe(cwd), None)?;
         }
         if let Some(change) = change {
             atomic_write(&change.path, &change.new)
@@ -721,12 +783,25 @@ pub fn uninstall(scope: Option<Scope>) -> Result<(), Error> {
             None => {
                 remove_driver(flag, cwd)?;
                 emit_out(&format!("removed the filter driver from the {} git config", config_name(flag)));
-                return Ok(());
+                return note_saved_values(repo);
             }
         }
     }
     if !removed_block {
         emit_out(&format!("nothing to uninstall {}", scope.describe(false)));
+    }
+    note_saved_values(repo)
+}
+
+/// Saved values outlive the filter: say where, so they can be deleted.
+fn note_saved_values(repo: Option<&Repo>) -> Result<(), Error> {
+    let Some(repo) = repo else { return Ok(()) };
+    let store = Store::find(&repo.toplevel)?;
+    if store.exists() {
+        emit_out(&format!(
+            "your saved .env files are still in {}; delete it to forget those values",
+            store.shown(store.dir())
+        ));
     }
     Ok(())
 }

@@ -20,6 +20,8 @@ set it up.
 positional arguments:
   COMMAND
     clean        filter stdin to stdout (what git runs)
+    filter-process
+                 clean and restore over git's filter protocol (what git runs)
     strip        print FILE without its values (never edits it)
     check        fail if staged (or committed) .env files hold values
     install      set up the filter (default: this repository)
@@ -73,6 +75,15 @@ const COMMANDS: &[Subcommand] = &[
         positionals: 0,
     },
     Subcommand {
+        name: "filter-process",
+        usage: "usage: dotenv-stripout filter-process [-h]",
+        help: "Speak git's long-running filter protocol on stdin and stdout: clean as `clean`
+does, saving the working file in .git/dotenv-stripout/, and put those values
+back when git checks the file out.",
+        options: &[],
+        positionals: 0,
+    },
+    Subcommand {
         name: "strip",
         usage: "usage: dotenv-stripout strip [-h] [FILE]",
         help: "Print FILE (or stdin) with every value removed, e.g. to write a template:
@@ -112,18 +123,24 @@ options:
     Subcommand {
         name: "install",
         usage: "usage: dotenv-stripout install [-h] [--local | --global | --shared]
-                               [--portable | --command CMD] [--if-repo]
-                               [--dry-run]",
+                               [--portable | --command CMD] [--no-restore]
+                               [--if-repo] [--dry-run]",
         help: "Define the filter driver in git config and add the managed attribute block.
 Idempotent; rolls back if git does not strip a probe. With no scope flag, in a
 repository whose committed .gitattributes already has the current block, it
 only defines the driver.
+
+The driver saves your .env files in .git/dotenv-stripout/ when they are
+staged, and puts your values back when git checks them out (a pull, switch,
+stash or reset), since the committed files have none.
 
 options:
 SCOPE
   --portable     record the bare name `dotenv-stripout` (found on PATH when git
                  runs)
   --command CMD  record CMD verbatim
+  --no-restore   don't save values or put them back (git then writes the
+                 committed template over your .env files)
   --if-repo      exit 0 when not in a git work tree or git is missing; with
                  --shared, verify .gitattributes instead of rewriting it
   --dry-run      show what would change; change nothing",
@@ -133,6 +150,7 @@ SCOPE
             flag("--shared", 1),
             flag("--portable", 2),
             takes_value("--command", 2),
+            flag("--no-restore", 0),
             flag("--if-repo", 0),
             flag("--dry-run", 0),
         ],
@@ -165,6 +183,7 @@ options:
 /// What a command line asks for.
 pub enum Action {
     Filter,
+    Process,
     /// No command, at a terminal: show the help and this repository's status.
     Overview,
     /// Help or the version, to print before exiting 0.
@@ -233,6 +252,7 @@ impl Parsed {
     fn action(self) -> Action {
         let command = match self.command {
             "clean" => return Action::Filter,
+            "filter-process" => return Action::Process,
             "strip" => Command::Strip(self.positionals.first().cloned()),
             "check" => Command::Check {
                 target: self.target(),
@@ -246,6 +266,7 @@ impl Parsed {
                 scope: self.scope(),
                 portable: self.has("--portable"),
                 command: self.value("--command"),
+                restore: !self.has("--no-restore"),
                 if_repo: self.has("--if-repo"),
                 dry_run: self.has("--dry-run"),
             }),
@@ -395,6 +416,15 @@ mod tests {
     fn commands_and_options() {
         assert!(matches!(parse_args(&[]), Ok(Action::Overview)));
         assert!(matches!(parse_args(&["clean"]), Ok(Action::Filter)));
+        assert!(matches!(parse_args(&["filter-process"]), Ok(Action::Process)));
+        assert!(matches!(
+            parse_args(&["install"]),
+            Ok(Action::Run(Command::Install(InstallOptions { restore: true, .. })))
+        ));
+        assert!(matches!(
+            parse_args(&["install", "--no-restore"]),
+            Ok(Action::Run(Command::Install(InstallOptions { restore: false, .. })))
+        ));
         assert!(matches!(parse_args(&["-V"]), Ok(Action::Print(v)) if v.ends_with(VERSION)));
         assert!(matches!(
             parse_args(&["check", "--rev", "HEAD"]),

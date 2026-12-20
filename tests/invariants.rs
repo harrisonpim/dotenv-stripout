@@ -1,7 +1,8 @@
 //! Property tests for the stripper's invariants: strip() never panics; it is
 //! idempotent; its output is a subsequence of its input; keys survive; and no
 //! value byte survives. And for restore(): it gives back the same version
-//! exactly, always strips back to the blob, and values follow their keys.
+//! exactly, always strips back to the blob (conflict markers aside), and
+//! values follow their keys.
 //!
 //! Each property runs 256 cases. Set `PROPTEST_CASES` for more: 5000 is a
 //! thorough run.
@@ -695,10 +696,34 @@ proptest! {
         }
     }
 
+    /// A merge conflict's markers stay, and the rest strips back as it was.
+    #[test]
+    fn restore_keeps_conflict_markers(saved in any_input(), other in any_input(), at in any::<usize>()) {
+        let ours = strip(&other).output;
+        let theirs = strip(&saved).output;
+        let split = ours.split_inclusive(|&c| c == b'\n').count();
+        let split = if split == 0 { 0 } else { at % split };
+        let lines: Vec<&[u8]> = ours.split_inclusive(|&c| c == b'\n').collect();
+        let head = lines[..split].concat();
+        let tail = lines[split..].concat();
+        let blob = [
+            &head[..], b"<<<<<<< HEAD\n", &tail[..], b"\n=======\n", &theirs[..], b"\n>>>>>>> main\n",
+        ].concat();
+        let restored = restore(&blob, &saved);
+        prop_assert_eq!(strip(&restored.output).output, strip(&blob).output);
+        for marker in ["<<<<<<< HEAD\n", "\n=======\n", "\n>>>>>>> main\n"] {
+            prop_assert!(restored.output.windows(marker.len()).any(|w| w == marker.as_bytes()));
+        }
+    }
+
     /// A blob committed without the filter is written as it is.
     #[test]
     fn restore_never_fills_an_unstripped_blob(saved in any_input(), blob in any_input()) {
         prop_assume!(strip(&blob).output != blob);
+        prop_assume!(!blob.split(|&c| c == b'\n').any(|line| {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            line == b"=======" || [b"<<<<<<<", b">>>>>>>", b"|||||||"].iter().any(|m| line.starts_with(*m))
+        }));
         prop_assert_eq!(restore(&blob, &saved).output, blob);
     }
 
