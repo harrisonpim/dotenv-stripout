@@ -99,7 +99,7 @@ The filter applies to `*.env` and `*.env.*`, but not to templates (`.env.example
 
 ## Caveats
 
-- **Your values are also kept in `.git/dotenv-stripout/`.** A pull, checkout, stash or merge writes the committed version, which has no values, and dotenv-stripout puts yours back from the copy it saved when you last staged the file, so run `git add .env` after filling values in. Anything that copies the whole folder, such as a Docker build without `.git` in `.dockerignore`, copies them too. Delete that folder to forget them.
+- **Your values are also kept in `.git/dotenv-stripout/`.** A pull, checkout, stash or merge writes the committed version, which has no values, and dotenv-stripout puts yours back from the copy it saved when git last read the file. Anything that copies the whole folder, such as a Docker build without `.git` in `.dockerignore`, copies them too. Delete that folder to forget them.
 - **Prose comments are committed as they are.** Don't put secrets in them.
 - **Some clients skip filters,** including tools built on libgit2 or JGit, and web uploads. `check` in a hook and in CI catches those cases. JGit strips, but doesn't put values back.
 - **History is not cleaned.** If a value was already committed, rotate it.
@@ -108,7 +108,7 @@ The filter applies to `*.env` and `*.env.*`, but not to templates (`.env.example
 
 | Command | What it does |
 |---|---|
-| `install [--global \| --shared]` | Set up the filter for this repo, for every repo, or for the team via `.gitattributes`. Also takes `--portable`, `--command CMD`, `--no-restore`, `--if-repo` and `--dry-run`. |
+| `install [--global \| --shared]` | Set up the filter for this repo, for every repo, or for the team via `.gitattributes`. Also takes `--portable`, `--command CMD`, `--if-repo` and `--dry-run`. |
 | `uninstall [--global \| --shared]` | Remove it. |
 | `status [--global]` | Exit 0 if the repo is protected. |
 | `check [--staged \| --rev REV \| --range A..B]` | Fail if a staged `.env` file, one in a commit, or one that any commit in a range added holds values. Also takes `--format github`. |

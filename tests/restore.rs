@@ -85,16 +85,12 @@ fn alice_and_bob() {
     assert_eq!(saved(alice, ".env"), "API_KEY=alice-secret\n");
     assert_eq!(team.sandbox.out(alice, &["show", "HEAD:.env"]), "API_KEY=");
 
-    // 2. Bob fills in his value; status says to save it, and `git add` does.
+    // 2. Bob fills in his value; `git add` saves it and stages nothing.
     assert_eq!(env(bob), "API_KEY=\n");
     write(&bob.join(".env"), "API_KEY=bob-secret\n");
-    let status = team.sandbox.cli(bob, &["status"]).run();
-    no_secret(&status);
-    assert_has(&status.err(), "not saved yet");
     team.ok(bob, &["add", ".env"]);
     team.assert_clean(bob);
     assert_eq!(saved(bob, ".env"), "API_KEY=bob-secret\n");
-    assert_lacks(&team.sandbox.cli(bob, &["status"]).ok().err(), "not saved yet");
 
     // 3 and 4. Alice adds a key; Bob's pull keeps his value.
     team.alice_pushes("API_KEY=alice-secret\nNEW_VAR=x-secret\n");
@@ -252,16 +248,18 @@ fn an_unstripped_blob_is_written_as_it_is() {
 }
 
 #[test]
-fn no_restore_writes_the_template_as_before() {
+fn a_driver_without_the_process_writes_the_template() {
+    // As a 0.10 install, or JGit, which ignores the process, leaves things.
     let team = Team::new();
     let alice = &team.alice;
-    team.sandbox.cli(alice, &["install", "--no-restore"]).ok();
-    team.git(alice, &["config", "filter.dotenvstripout.process"]).assert_exit(1);
+    team.ok(alice, &["config", "--unset", "filter.dotenvstripout.process"]);
     std::fs::remove_file(alice.join(".env")).unwrap();
     team.ok(alice, &["checkout", ".env"]);
     assert_eq!(env(alice), "API_KEY=\n");
+    let status = team.sandbox.cli(alice, &["status"]).ok();
+    assert_has(&status.out(), "restore: off");
 
-    // Turning it back on picks up the saved copy.
+    // Installing again turns it on, and picks up the saved copy.
     team.sandbox.cli(alice, &["install"]).ok();
     std::fs::remove_file(alice.join(".env")).unwrap();
     team.ok(alice, &["checkout", ".env"]);

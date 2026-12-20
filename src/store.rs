@@ -122,7 +122,7 @@ fn line(data: &[u8]) -> &[u8] {
 }
 
 /// How many assignments in `data` have values.
-pub fn values(data: &[u8]) -> usize {
+fn values(data: &[u8]) -> usize {
     strip(data).findings.iter().filter(|finding| finding.key.is_some()).count()
 }
 

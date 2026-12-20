@@ -123,8 +123,8 @@ options:
     Subcommand {
         name: "install",
         usage: "usage: dotenv-stripout install [-h] [--local | --global | --shared]
-                               [--portable | --command CMD] [--no-restore]
-                               [--if-repo] [--dry-run]",
+                               [--portable | --command CMD] [--if-repo]
+                               [--dry-run]",
         help: "Define the filter driver in git config and add the managed attribute block.
 Idempotent; rolls back if git does not strip a probe. With no scope flag, in a
 repository whose committed .gitattributes already has the current block, it
@@ -139,8 +139,6 @@ SCOPE
   --portable     record the bare name `dotenv-stripout` (found on PATH when git
                  runs)
   --command CMD  record CMD verbatim
-  --no-restore   don't save values or put them back (git then writes the
-                 committed template over your .env files)
   --if-repo      exit 0 when not in a git work tree or git is missing; with
                  --shared, verify .gitattributes instead of rewriting it
   --dry-run      show what would change; change nothing",
@@ -150,7 +148,6 @@ SCOPE
             flag("--shared", 1),
             flag("--portable", 2),
             takes_value("--command", 2),
-            flag("--no-restore", 0),
             flag("--if-repo", 0),
             flag("--dry-run", 0),
         ],
@@ -266,7 +263,6 @@ impl Parsed {
                 scope: self.scope(),
                 portable: self.has("--portable"),
                 command: self.value("--command"),
-                restore: !self.has("--no-restore"),
                 if_repo: self.has("--if-repo"),
                 dry_run: self.has("--dry-run"),
             }),
@@ -417,14 +413,6 @@ mod tests {
         assert!(matches!(parse_args(&[]), Ok(Action::Overview)));
         assert!(matches!(parse_args(&["clean"]), Ok(Action::Filter)));
         assert!(matches!(parse_args(&["filter-process"]), Ok(Action::Process)));
-        assert!(matches!(
-            parse_args(&["install"]),
-            Ok(Action::Run(Command::Install(InstallOptions { restore: true, .. })))
-        ));
-        assert!(matches!(
-            parse_args(&["install", "--no-restore"]),
-            Ok(Action::Run(Command::Install(InstallOptions { restore: false, .. })))
-        ));
         assert!(matches!(parse_args(&["-V"]), Ok(Action::Print(v)) if v.ends_with(VERSION)));
         assert!(matches!(
             parse_args(&["check", "--rev", "HEAD"]),
