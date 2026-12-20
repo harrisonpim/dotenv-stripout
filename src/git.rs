@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::env;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -64,12 +64,6 @@ pub fn block_lines() -> Vec<String> {
 #[derive(Debug, Clone)]
 pub struct Repo {
     pub toplevel: PathBuf,
-}
-
-pub struct ConfigValue {
-    pub scope: String,
-    pub origin: String,
-    pub value: String,
 }
 
 /// Where git runs: a directory, and optionally outside every repository.
@@ -259,10 +253,6 @@ pub fn find_repo(cwd: Option<&Path>) -> Result<Option<Repo>, Error> {
     Err(Error::env(describe_failure(&["rev-parse"], &proc)))
 }
 
-pub fn require_repo() -> Result<Repo, Error> {
-    find_repo(None)?.ok_or_else(|| Error::env("not inside a git work tree"))
-}
-
 /// git's output as lines, without their terminators.
 fn split_lines(data: &[u8]) -> Vec<&[u8]> {
     let mut lines: Vec<&[u8]> = data.split(|&b| b == b'\n').collect();
@@ -311,10 +301,6 @@ impl Outside {
 
     pub fn at(&self) -> At<'_> {
         At { cwd: Some(&self.path), outside: Some(self) }
-    }
-
-    pub fn at_dir<'a>(&'a self, cwd: &'a Path) -> At<'a> {
-        At { cwd: Some(cwd), outside: Some(self) }
     }
 }
 
@@ -449,7 +435,7 @@ fn records(data: &[u8]) -> Vec<[&[u8]; 3]> {
 }
 
 /// Every value of `key` in effect, last one wins.
-pub fn config_values(key: &str, at: At) -> Result<Vec<ConfigValue>, Error> {
+pub fn config_values(key: &str, at: At) -> Result<Vec<String>, Error> {
     let args = ["config", "--show-scope", "--show-origin", "-z", "--get-all", key];
     let proc = try_run(&args, at, None)?;
     match proc.status.code() {
@@ -457,18 +443,11 @@ pub fn config_values(key: &str, at: At) -> Result<Vec<ConfigValue>, Error> {
         Some(0) => {}
         _ => return Err(Error::env(describe_failure(&args, &proc))),
     }
-    Ok(records(&proc.stdout)
-        .into_iter()
-        .map(|[scope, origin, value]| ConfigValue {
-            scope: decode(scope),
-            origin: os_path(origin).to_string_lossy().into_owned(),
-            value: decode(value),
-        })
-        .collect())
+    Ok(records(&proc.stdout).into_iter().map(|[_scope, _origin, value]| decode(value)).collect())
 }
 
 pub fn config_get(key: &str, at: At) -> Result<Option<String>, Error> {
-    Ok(config_values(key, at)?.pop().map(|v| v.value))
+    Ok(config_values(key, at)?.pop())
 }
 
 /// git's boolean syntax; None for unset or unparseable values.
@@ -704,10 +683,6 @@ pub fn os_error(action: &str, path: &Path, error: &std::io::Error) -> Error {
 
 pub fn path_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
-}
-
-pub fn os_string(text: &str) -> OsString {
-    OsString::from(text)
 }
 
 #[cfg(test)]

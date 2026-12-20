@@ -64,6 +64,14 @@ fn install(sandbox: &Sandbox, cwd: &Path, args: &[&str]) -> Output {
     proc
 }
 
+/// `check` finds the filter set up here.
+#[track_caller]
+fn assert_set_up(sandbox: &Sandbox, cwd: &Path) {
+    let proc = sandbox.cli(cwd, &["check", "--require-filter"]).run();
+    assert_lacks(&proc.err(), "isn't set up");
+    proc.assert_exit(0);
+}
+
 fn staged_blob(sandbox: &Sandbox, repo: &Path, path: &str) -> Vec<u8> {
     sandbox.git(repo, &["cat-file", "-p", &format!(":{path}")]).ok().stdout
 }
@@ -101,13 +109,25 @@ fn chmod(path: &Path, mode: u32) {
 }
 
 /// A `dotenv-stripout` in `dir`: the binary under test, hard-linked or copied
-/// (status would judge a symlink by where its target lives).
+/// (install judges a symlink by where it is, not where its target lives).
 fn binary_in(dir: PathBuf) -> PathBuf {
     let path = mkdir(dir).join("dotenv-stripout");
     if fs::hard_link(BIN, &path).is_err() {
         fs::copy(BIN, &path).expect("copy the binary");
     }
     path
+}
+
+/// A PATH with git on it and nothing else.
+fn only_git(sandbox: &Sandbox) -> PathBuf {
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let git = std::env::split_paths(&inherited)
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .expect("git on PATH");
+    let dir = mkdir(sandbox.root.join("only-git"));
+    symlink(git, dir.join("git")).unwrap();
+    dir
 }
 
 /// False when running as root, which ignores permission bits.
@@ -129,18 +149,18 @@ fn repository_path_with_line_separator_characters() {
     let sandbox = Sandbox::new();
     let repo = sandbox.init_repo("sep\x1cdir\x0bx");
     sandbox.cli(&repo, &["install", "--portable"]).ok();
-    sandbox.cli(&repo, &["status"]).ok();
+    assert_set_up(&sandbox, &repo);
 }
 
 #[test]
-fn global_status_survives_an_unusable_tmpdir() {
+fn global_install_survives_an_unusable_tmpdir() {
     let sandbox = Sandbox::new();
     let proc = sandbox
-        .cli(&sandbox.root, &["status", "--global"])
+        .cli(&sandbox.root, &["install", "--global"])
         .env("TMPDIR", sandbox.root.join("missing"))
         .run();
-    proc.assert_exit(1);
-    assert_has(&proc.err(), "not installed");
+    no_secret(&proc);
+    assert_lacks(&proc.err(), "panicked");
 }
 
 #[test]
@@ -148,7 +168,7 @@ fn local_install_strips_on_add_and_commit() {
     let sandbox = Sandbox::new();
     let repo = sandbox.init_repo("repo");
     write(&repo.join(".env"), DOTENV);
-    let proc = install(&sandbox, &repo, &["--portable"]);
+    let proc = install(&sandbox, &repo, &["--local", "--portable"]);
     proc.assert_exit(0);
     assert_has(&proc.out(), "self-test passed");
 
@@ -182,17 +202,21 @@ fn global_install_applies_to_new_repositories() {
     sandbox.commit(&repo, &[]);
     assert_eq!(staged_blob(&sandbox, &repo, ".env.local"), STRIPPED.as_bytes());
     assert_eq!(staged_blob(&sandbox, &repo, ".env.example"), b"EXAMPLE=kept\n");
-    sandbox.cli(&repo, &["status"]).ok();
-    let status = sandbox.cli(&outside, &["status", "--global"]).ok();
-    assert_has(&status.out(), "protected");
+    let check = sandbox.cli(&repo, &["check"]).ok();
+    assert_lacks(&check.err(), "isn't set up");
 }
 
 #[test]
-fn shared_install_writes_gitattributes() {
+fn plain_install_writes_gitattributes() {
     let sandbox = Sandbox::new();
     let repo = sandbox.init_repo("repo");
     write(&repo.join(".gitattributes"), "*.png binary\n");
     sandbox.commit(&repo, &[]);
+    let proc = install(&sandbox, &repo, &["--portable"]);
+    proc.assert_exit(0);
+    assert_has(&proc.out(), "Commit .gitattributes");
+    assert_eq!(read(&repo.join(".gitattributes")), format!("*.png binary\n\n{BLOCK}").as_bytes());
+    // --shared, from before 0.12, is the same
     install(&sandbox, &repo, &["--shared", "--portable"]).assert_exit(0);
     assert_eq!(read(&repo.join(".gitattributes")), format!("*.png binary\n\n{BLOCK}").as_bytes());
     assert!(lacks_block(&info_attributes(&repo)));
@@ -206,61 +230,51 @@ fn shared_install_writes_gitattributes() {
 fn install_is_idempotent() {
     let sandbox = Sandbox::new();
     let repo = sandbox.init_repo("repo");
-    let attributes = info_attributes(&repo);
+    let attributes = repo.join(".gitattributes");
     install(&sandbox, &repo, &["--portable"]).assert_exit(0);
     let first = read(&attributes);
     let config = read(&repo.join(".git").join("config"));
     let proc = install(&sandbox, &repo, &["--portable"]);
     proc.assert_exit(0);
     assert_has(&proc.out(), "already installed");
+    assert_lacks(&proc.out(), "Commit .gitattributes");
     assert_eq!(read(&attributes), first);
     assert_eq!(read(&repo.join(".git").join("config")), config);
 }
 
 #[test]
-fn dry_run_advice_is_a_step_for_after_installing() {
+fn install_advises_restaging_values_already_staged() {
     let sandbox = Sandbox::new();
     let repo = sandbox.init_repo("repo");
     write(&repo.join(".env"), DOTENV);
     sandbox.commit(&repo, &[]);
-    let proc = install(&sandbox, &repo, &["--portable", "--dry-run"]);
+    let proc = install(&sandbox, &repo, &["--portable"]);
     proc.assert_exit(0);
     assert_has(
         &proc.err(),
-        "After installing, re-stage them stripped with (your working-tree files are not \
-         changed):\n    git add --renormalize -- .env",
+        "  Re-stage them stripped (your working-tree files are not changed):\n    git add --renormalize -- .env",
     );
-    let proc = install(&sandbox, &repo, &["--portable"]);
-    proc.assert_exit(0);
-    assert_has(&proc.err(), "  Re-stage them stripped (your");
 }
 
 #[test]
-fn dry_run_changes_nothing() {
-    let sandbox = Sandbox::new();
-    let repo = sandbox.init_repo("repo");
-    let config = read(&repo.join(".git").join("config"));
-    let proc = install(&sandbox, &repo, &["--portable", "--dry-run"]);
-    proc.assert_exit(0);
-    assert_has(&proc.out(), "would set filter.dotenvstripout.clean = dotenv-stripout");
-    assert_has(&proc.out(), "would create");
-    assert_eq!(read(&repo.join(".git").join("config")), config);
-    assert!(!info_attributes(&repo).exists());
-    install(&sandbox, &repo, &["--global", "--portable", "--dry-run"]).assert_exit(0);
-    assert!(!sandbox.global_config.exists());
-    assert!(!sandbox.xdg_attributes.exists());
-}
-
-#[test]
-fn if_repo_outside_a_work_tree_exits_0() {
+fn an_npm_install_script_outside_a_work_tree_exits_0() {
     let sandbox = Sandbox::new();
     let outside = mkdir(sandbox.root.join("outside"));
     let proc = install(&sandbox, &outside, &["--shared", "--if-repo", "--portable"]);
     proc.assert_exit(0);
     assert_has(&proc.out(), "not inside a git work tree");
+    let proc = sandbox
+        .cli(&outside, &["install", "--portable"])
+        .env("npm_lifecycle_event", "prepare")
+        .run();
+    proc.assert_exit(0);
+    assert_has(&proc.out(), "not inside a git work tree");
     assert!(!sandbox.global_config.exists());
-    // without --if-repo it is an environment error
+    // otherwise it is an environment error
     install(&sandbox, &outside, &["--portable"]).assert_exit(3);
+    let proc =
+        sandbox.cli(&outside, &["install", "--portable"]).env("npm_lifecycle_event", "test").run();
+    proc.assert_exit(3);
 }
 
 #[test]
@@ -273,12 +287,14 @@ fn if_repo_without_git_exits_0() {
 }
 
 #[test]
-fn shared_if_repo_never_rewrites_gitattributes() {
+fn an_npm_install_script_never_rewrites_gitattributes() {
     let sandbox = Sandbox::new();
     let repo = sandbox.init_repo("repo");
     write(&repo.join(".gitattributes"), "*.png binary\n");
     sandbox.commit(&repo, &[]);
-    let proc = install(&sandbox, &repo, &["--shared", "--if-repo", "--portable"]);
+    let proc =
+        sandbox.cli(&repo, &["install", "--portable"]).env("npm_lifecycle_event", "prepare").run();
+    no_secret(&proc);
     proc.assert_exit(0);
     assert_eq!(read(&repo.join(".gitattributes")), b"*.png binary\n");
     assert_has(&proc.err(), "lacks the current dotenv-stripout block");
@@ -290,26 +306,26 @@ fn shared_if_repo_never_rewrites_gitattributes() {
 }
 
 #[test]
-fn shared_if_repo_verifies_a_current_gitattributes() {
+fn an_npm_install_script_uses_a_current_gitattributes() {
     let sandbox = Sandbox::new();
     let repo = sandbox.init_repo("repo");
     write(&repo.join(".gitattributes"), BLOCK);
     sandbox.commit(&repo, &[]);
-    let proc = install(&sandbox, &repo, &["--shared", "--if-repo", "--portable"]);
+    let proc = install(&sandbox, &repo, &["--if-repo", "--portable"]);
     proc.assert_exit(0);
     assert_has(&proc.out(), "has the current dotenv-stripout block");
     assert_eq!(read(&repo.join(".gitattributes")), BLOCK.as_bytes());
     assert!(lacks_block(&info_attributes(&repo)));
-    sandbox.cli(&repo, &["status"]).ok();
+    assert_eq!(sandbox.out(&repo, &["status", "--porcelain"]), "");
 }
 
-/// A repository installed with --shared whose .gitattributes (with
+/// A repository installed with a plain `install` whose .gitattributes (with
 /// `exemption` after the block) is committed.
 fn shared_origin(sandbox: &Sandbox, exemption: &str) -> PathBuf {
     let origin = sandbox.init_repo("origin");
     write(&origin.join("README"), "x");
     sandbox.commit(&origin, &[]);
-    install(sandbox, &origin, &["--shared", "--portable"]).assert_exit(0);
+    install(sandbox, &origin, &["--portable"]).assert_exit(0);
     append(&origin.join(".gitattributes"), exemption);
     write(&origin.join("config").join("defaults.env"), "B=2\n");
     sandbox.git(&origin, &["add", "-A"]).ok();
@@ -330,8 +346,8 @@ fn plain_install_in_a_clone_of_a_shared_repo_defines_only_the_driver() {
     let clone = clone(&sandbox, &origin, &[]);
     let proc = install(&sandbox, &clone, &["--portable"]);
     proc.assert_exit(0);
-    assert_has(&proc.out(), "only defines the filter driver");
-    assert_has(&proc.out(), "the filter driver only");
+    assert_lacks(&proc.out(), "attributes:");
+    assert_eq!(sandbox.out(&clone, &["status", "--porcelain"]), "");
     assert!(lacks_block(&info_attributes(&clone)));
     assert_eq!(local_config(&sandbox, &clone, "filter.dotenvstripout.required"), "true");
     // the team's exemption still works, and .env files are still stripped
@@ -340,7 +356,6 @@ fn plain_install_in_a_clone_of_a_shared_repo_defines_only_the_driver() {
     sandbox.git(&clone, &["add", "-A"]).ok();
     assert_eq!(staged_blob(&sandbox, &clone, "config/defaults.env"), b"B=3\n");
     assert_eq!(staged_blob(&sandbox, &clone, ".env"), STRIPPED.as_bytes());
-    sandbox.cli(&clone, &["status"]).ok();
     // idempotent
     let proc = install(&sandbox, &clone, &["--portable"]);
     proc.assert_exit(0);
@@ -354,21 +369,24 @@ fn explicit_local_install_keeps_writing_the_local_block() {
     let clone = clone(&sandbox, &origin, &[]);
     let proc = install(&sandbox, &clone, &["--local", "--portable"]);
     proc.assert_exit(0);
-    assert_lacks(&proc.out(), "only defines the filter driver");
     assert!(ends_with_block(&info_attributes(&clone)));
 }
 
 #[test]
-fn plain_install_ignores_an_uncommitted_or_outdated_gitattributes_block() {
+fn an_earlier_private_install_stays_private() {
+    // 0.10 and 0.11 wrote the block to .git/info/attributes by default.
     let sandbox = Sandbox::new();
     let repo = sandbox.init_repo("repo");
-    write(&repo.join("README"), "x");
-    sandbox.commit(&repo, &[]);
-    write(&repo.join(".gitattributes"), BLOCK); // not committed
+    install(&sandbox, &repo, &["--local", "--portable"]).assert_exit(0);
     let proc = install(&sandbox, &repo, &["--portable"]);
     proc.assert_exit(0);
-    assert_lacks(&proc.out(), "only defines the filter driver");
-    assert!(ends_with_block(&info_attributes(&repo)));
+    assert_has(&proc.out(), "stays private to you");
+    assert_has(&proc.out(), "dotenv-stripout uninstall --local && dotenv-stripout install");
+    assert!(!repo.join(".gitattributes").exists());
+    // and a plain uninstall removes it
+    sandbox.cli(&repo, &["uninstall"]).ok();
+    assert!(lacks_block(&info_attributes(&repo)));
+    sandbox.git(&repo, &["config", "--local", "--get-regexp", "^filter"]).run().assert_exit(1);
 }
 
 // --- git's language and ownership checks ---------------------------------------
@@ -398,7 +416,7 @@ fn translated_git_messages_do_not_matter() {
     assert_has(&proc.out(), "not inside a git work tree");
     german(&outside, &["install", "--global", "--portable"]).assert_exit(0);
     german(&outside, &["uninstall", "--global"]).assert_exit(0);
-    let proc = german(&outside, &["status"]);
+    let proc = german(&outside, &["check"]);
     proc.assert_exit(3);
     assert_has(&proc.err(), "not inside a git work tree");
     // a bare repository has no work tree: check --rev still works there
@@ -427,7 +445,7 @@ fn if_repo_exits_0_when_git_refuses_the_repository() {
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].starts_with("warning: could not detect a git repository here"), "{err}");
     assert_has(lines[0], "dubious ownership");
-    assert!(lines[0].ends_with("not installing (--if-repo)"), "{err}");
+    assert!(lines[0].ends_with("not installing"), "{err}");
     assert_lacks(
         &String::from_utf8_lossy(&read(&repo.join(".git").join("config"))),
         "dotenvstripout",
@@ -468,7 +486,7 @@ fn default_install_without_an_executable_on_path() {
 }
 
 #[test]
-fn a_temporary_command_is_recorded_and_status_warns() {
+fn a_temporary_command_is_recorded_with_a_warning() {
     let sandbox = Sandbox::new();
     let tmpdir = sandbox.root.join("tmpdir");
     let launcher = binary_in(tmpdir.join("bin"));
@@ -479,13 +497,15 @@ fn a_temporary_command_is_recorded_and_status_warns() {
             .env("TMPDIR", &tmpdir)
             .env("PATH", common::path_with(&[launcher.parent().unwrap()]))
     };
-    run(&["install"]).ok();
+    let installed = run(&["install"]).ok();
+    assert_has(
+        &installed.err(),
+        "the filter command is in a temporary directory; it may disappear",
+    );
     let recorded = local_config(&sandbox, &repo, "filter.dotenvstripout.clean");
     assert_eq!(recorded, launcher.to_str().unwrap());
     let process = local_config(&sandbox, &repo, "filter.dotenvstripout.process");
     assert_eq!(process, format!("{} filter-process", launcher.to_str().unwrap()));
-    let status = run(&["status"]).ok();
-    assert_has(&status.err(), "the filter process is in a temporary directory; it may disappear");
 }
 
 #[test]
@@ -505,7 +525,7 @@ fn command_with_spaces_is_quoted_and_works() {
 fn failed_self_test_rolls_back() {
     let sandbox = Sandbox::new();
     let repo = sandbox.init_repo("repo");
-    let attributes = info_attributes(&repo);
+    let attributes = repo.join(".gitattributes");
     write(&attributes, "*.png binary\n");
     let config = read(&repo.join(".git").join("config"));
     let proc = install(&sandbox, &repo, &["--command", "cat"]);
@@ -528,7 +548,7 @@ fn install_names_the_attributes_file_it_cannot_write() {
     let repo = sandbox.init_repo("repo");
     let info = mkdir(repo.join(".git").join("info"));
     chmod(&info, 0o555);
-    let proc = install(&sandbox, &repo, &["--portable"]);
+    let proc = install(&sandbox, &repo, &["--local", "--portable"]);
     chmod(&info, 0o755);
     proc.assert_exit(3);
     let err = proc.err();
@@ -551,7 +571,7 @@ fn uninstall_reports_failures() {
         return;
     }
     let repo = sandbox.init_repo("repo");
-    install(&sandbox, &repo, &["--portable"]).assert_exit(0);
+    install(&sandbox, &repo, &["--local", "--portable"]).assert_exit(0);
     let info = repo.join(".git").join("info");
     chmod(&info, 0o555);
     let proc = sandbox.cli(&repo, &["uninstall"]).run();
@@ -614,9 +634,9 @@ fn missing_filter_program_makes_git_add_fail() {
         proc.assert_exit(128);
         assert_has(&proc.err(), message);
         assert_eq!(sandbox.git(&repo, &["ls-files"]).ok().stdout, b"");
-        let status = sandbox.cli(&repo, &["status"]).run();
-        status.assert_exit(1);
-        assert_has(&status.err(), "cannot be found");
+        let check = sandbox.cli(&repo, &["check", "--require-filter"]).run();
+        check.assert_exit(1);
+        assert_has(&check.err(), "cannot be found");
         fs::rename(sandbox.root.join("gone"), &launcher).unwrap();
     }
 }
@@ -638,47 +658,34 @@ fn half_install_is_reported_and_uninstall_repairs_it() {
     sandbox.git(&repo, &["add", ".env"]).ok();
     assert_eq!(staged_blob(&sandbox, &repo, ".env"), DOTENV.as_bytes());
 
-    let status = sandbox.cli(&repo, &["status"]).run();
-    status.assert_exit(1);
-    assert_has(&status.err(), "CRITICAL: half-installed");
-    let status = sandbox.cli(&sandbox.root, &["status", "--global"]).run();
-    status.assert_exit(1);
-    assert_has(&status.err(), "CRITICAL: half-installed");
+    // check says so (the raw file fails it too), and install is the fix
+    let check = sandbox.cli(&repo, &["check"]).run();
+    check.assert_exit(1);
+    assert_has(&check.err(), "the filter isn't set up here (no filter.dotenvstripout.clean command is configured): run `dotenv-stripout install`");
 
     sandbox.cli(&sandbox.root, &["uninstall", "--global"]).ok();
     assert_eq!(read(&sandbox.xdg_attributes), b"");
-    let status = sandbox.cli(&sandbox.root, &["status", "--global"]).run();
-    status.assert_exit(1);
-    assert_lacks(&status.err(), "CRITICAL");
-    assert_has(&status.err(), "not installed");
     sandbox.cli(&sandbox.root, &["uninstall", "--global"]).ok(); // idempotent
 }
 
 #[test]
-fn half_install_advice_names_where_the_attributes_come_from() {
+fn check_hints_at_setup_in_a_clone_nobody_installed_in() {
     let sandbox = Sandbox::new();
-    write(&sandbox.xdg_attributes, half_install());
-    let repo = sandbox.init_repo("repo");
-    let status = sandbox.cli(&repo, &["status"]).run();
-    status.assert_exit(1);
-    let err = status.err();
-    assert_has(&err, "CRITICAL: half-installed");
-    assert_has(&err, "install --global");
-    assert_has(&err, "uninstall --global");
-    assert_has(&err, sandbox.xdg_attributes.to_str().unwrap());
-    write(&sandbox.xdg_attributes, "");
-    // a clone of a --shared repository where nobody installed the driver
     let clone = clone(&sandbox, &shared_origin(&sandbox, ""), &[]);
-    let status = sandbox.cli(&clone, &["status"]).run();
-    status.assert_exit(1);
-    let err = status.err();
-    assert_has(&err, "CRITICAL: half-installed");
-    assert_has(&err, "this repository's .gitattributes");
-    assert_lacks(&err, "uninstall");
-    // a local block: local advice, as before
-    write(&info_attributes(&repo), BLOCK);
-    let status = sandbox.cli(&repo, &["status"]).run();
-    assert_has(&status.err(), "(or `dotenv-stripout uninstall` to remove the attributes)");
+    // the hint does not fail an unrelated commit
+    let check = sandbox.cli(&clone, &["check"]).ok();
+    assert_has(&check.err(), "the filter isn't set up here");
+    assert_has(&check.err(), ": run `dotenv-stripout install`");
+    // a pre-commit hook runs the binary from its own environment, where
+    // `dotenv-stripout` may not be a command: say where to get it
+    let check = sandbox.cli(&clone, &["check"]).env("PATH", only_git(&sandbox)).ok();
+    assert_has(
+        &check.err(),
+        "install dotenv-stripout (https://github.com/harrisonpim/dotenv-stripout#install), then run `dotenv-stripout install`",
+    );
+    // installing clears it
+    install(&sandbox, &clone, &["--portable"]).assert_exit(0);
+    assert_set_up(&sandbox, &clone);
 }
 
 #[test]
@@ -703,14 +710,14 @@ fn linked_worktree() {
     sandbox.commit(&repo, &[]);
     let worktree = sandbox.root.join("worktree");
     sandbox.git(&repo, &["worktree", "add", "-q"]).arg(&worktree).ok();
-    install(&sandbox, &worktree, &["--portable"]).assert_exit(0);
+    install(&sandbox, &worktree, &["--local", "--portable"]).assert_exit(0);
     assert!(ends_with_block(&info_attributes(&repo)));
     let own = repo.join(".git").join("worktrees").join("worktree").join("info").join("attributes");
     assert!(!own.exists());
     write(&worktree.join(".env"), DOTENV);
     sandbox.git(&worktree, &["add", ".env"]).ok();
     assert_eq!(staged_blob(&sandbox, &worktree, ".env"), STRIPPED.as_bytes());
-    sandbox.cli(&worktree, &["status"]).ok();
+    assert_set_up(&sandbox, &worktree);
 }
 
 #[test]
@@ -801,31 +808,23 @@ fn a_deliberate_env_exemption_is_not_a_missing_install() {
     let repo = sandbox.init_repo("repo");
     write(&repo.join(".env"), DOTENVX);
     sandbox.commit(&repo, &[]);
-    let proc = install(&sandbox, &repo, &["--portable"]);
+    let proc = install(&sandbox, &repo, &["--local", "--portable"]);
     proc.assert_exit(0);
     // re-staging would strip the ciphertext, so install does not advise it
     assert_lacks(&proc.err(), "--renormalize");
     let info = info_attributes(&repo);
     append(&info, "/.env -filter\n");
-    let status = sandbox.cli(&repo, &["status"]).ok();
-    assert_has(&status.err(), ".env is exempt (-filter)");
-    assert_has(&status.out(), "protected");
+    assert_set_up(&sandbox, &repo);
     let changed = format!("{DOTENVX}NEW=\"encrypted:BNew==\"\n");
     write(&repo.join(".env"), &changed);
     sandbox.git(&repo, &["add", ".env"]).ok();
     assert_eq!(staged_blob(&sandbox, &repo, ".env"), changed.as_bytes());
-    let proc = sandbox.cli(&repo, &["check", "--require-filter"]).ok();
-    assert_lacks(&proc.err(), "filter not installed");
     install(&sandbox, &repo, &["--portable"]).assert_exit(0);
     assert!(read(&info).ends_with(b"/.env -filter\n")); // kept after the block
                                                         // but .env.local must still be filtered
     append(&info, "/.env.local -filter\n");
-    let status = sandbox.cli(&repo, &["status"]).run();
-    status.assert_exit(1);
-    assert_has(
-        &status.err(),
-        "problem: .env is not assigned filter=dotenvstripout (it is -filter)",
-    );
+    let proc = sandbox.cli(&repo, &["check"]).ok();
+    assert_has(&proc.err(), ".env is not assigned filter=dotenvstripout (it is -filter)");
     let proc = sandbox.cli(&repo, &["check", "--require-filter"]).run();
     proc.assert_exit(1);
     assert_has(&proc.err(), ".env is not assigned filter=dotenvstripout (it is -filter)");
@@ -858,7 +857,7 @@ fn install_names_env_files_the_filter_does_not_reach() {
     sandbox.git(&repo, &["config", "core.ignorecase", "false"]).ok();
     write(&repo.join("Prod.ENV"), "K=\n");
     write(&repo.join("x.env"), "K=\n");
-    install(&sandbox, &repo, &["--portable"]).assert_exit(0);
+    install(&sandbox, &repo, &["--local", "--portable"]).assert_exit(0);
     append(&info_attributes(&repo), "/x.env filter=lfs\n");
     let proc = install(&sandbox, &repo, &["--portable"]);
     proc.assert_exit(0);
@@ -890,7 +889,7 @@ fn uninstall_local_and_idempotency() {
     let repo = sandbox.init_repo("repo");
     let info = info_attributes(&repo);
     write(&info, "*.png binary\n");
-    install(&sandbox, &repo, &["--portable"]).assert_exit(0);
+    install(&sandbox, &repo, &["--local", "--portable"]).assert_exit(0);
     sandbox.cli(&repo, &["uninstall"]).ok();
     assert_eq!(read(&info), b"*.png binary\n");
     assert_lacks(
@@ -905,58 +904,28 @@ fn uninstall_local_and_idempotency() {
 fn uninstall_shared_keeps_driver_while_local_block_remains() {
     let sandbox = Sandbox::new();
     let repo = sandbox.init_repo("repo");
-    install(&sandbox, &repo, &["--portable"]).assert_exit(0);
+    install(&sandbox, &repo, &["--local", "--portable"]).assert_exit(0);
     install(&sandbox, &repo, &["--shared", "--portable"]).assert_exit(0);
     let proc = sandbox.cli(&repo, &["uninstall", "--shared"]).ok();
     assert!(!repo.join(".gitattributes").exists());
     assert_has(&proc.out(), "kept the local filter driver");
+    assert_has(&proc.out(), "Run `dotenv-stripout uninstall --local`");
     assert_eq!(sandbox.out(&repo, &["config", "filter.dotenvstripout.clean"]), "dotenv-stripout");
     sandbox.cli(&repo, &["uninstall"]).ok();
     sandbox.git(&repo, &["config", "filter.dotenvstripout.clean"]).run().assert_exit(1);
 }
 
-// --- status ----------------------------------------------------------------------
-
 #[test]
-fn status_exit_codes() {
+fn global_install_names_a_local_command_that_overrides_it() {
     let sandbox = Sandbox::new();
-    let outside = mkdir(sandbox.root.join("outside"));
-    sandbox.cli(&outside, &["status"]).run().assert_exit(3);
-    let repo = sandbox.init_repo("repo");
-    let proc = sandbox.cli(&repo, &["status"]).run();
-    proc.assert_exit(1);
-    assert_has(&proc.err(), "not installed");
-    install(&sandbox, &repo, &["--portable"]).assert_exit(0);
-    let proc = sandbox.cli(&repo, &["status"]).ok();
-    assert_has(&proc.out(), "filter process: dotenv-stripout filter-process  (local config");
-    assert_has(&proc.out(), "restore: on (values saved in .git");
-    // A 0.10 install has no process.
-    sandbox.git(&repo, &["config", "--unset", "filter.dotenvstripout.process"]).ok();
-    let proc = sandbox.cli(&repo, &["status"]).ok();
-    assert_has(&proc.out(), "filter command: dotenv-stripout  (local config");
-    assert_has(&proc.out(), "restore: off");
-}
-
-#[test]
-fn status_reports_a_local_command_shadowing_the_global_one() {
-    let sandbox = Sandbox::new();
-    install(&sandbox, &sandbox.root, &["--global", "--portable"]).assert_exit(0);
-    sandbox
-        .git(&sandbox.root, &["config", "--global", "--unset", "filter.dotenvstripout.process"])
-        .ok();
     let repo = sandbox.init_repo("repo");
     sandbox.git(&repo, &["config", "filter.dotenvstripout.clean", "cat"]).ok();
-    let proc = sandbox.cli(&repo, &["status"]).run();
-    proc.assert_exit(1);
-    assert_has(&proc.err(), "overrides your global one");
-    assert_has(&proc.err(), "probe failed");
-
-    // With restore on, git runs the global process and ignores the clean command.
-    install(&sandbox, &sandbox.root, &["--global", "--portable"]).assert_exit(0);
-    let proc = sandbox.cli(&repo, &["status"]).run();
+    let proc = install(&sandbox, &repo, &["--global", "--portable"]);
     proc.assert_exit(0);
-    assert_has(&proc.out(), "filter process: dotenv-stripout filter-process  (global config");
-    assert_has(&proc.out(), "clean command, for other clients: cat");
+    assert_has(
+        &proc.err(),
+        "this repository's own filter command overrides the global one here: cat",
+    );
 }
 
 // --- check -----------------------------------------------------------------------
@@ -1006,6 +975,10 @@ fn check_passes_on_stripped_content() {
     let sandbox = Sandbox::new();
     let repo = sandbox.init_repo("repo");
     stage_raw(&sandbox, &repo, ".env", STRIPPED);
+    let proc = sandbox.cli(&repo, &["check"]).ok();
+    assert_eq!(proc.out(), "");
+    assert_eq!(proc.err().lines().count(), 1, "only the setup hint: {}", proc.err());
+    install(&sandbox, &repo, &["--portable"]).assert_exit(0);
     let proc = sandbox.cli(&repo, &["check"]).ok();
     assert_eq!((proc.stdout, proc.stderr), (vec![], vec![]));
 }
@@ -1326,9 +1299,25 @@ fn check_require_filter() {
     stage_raw(&sandbox, &repo, ".env", STRIPPED);
     let proc = sandbox.cli(&repo, &["check", "--require-filter"]).run();
     proc.assert_exit(1);
-    assert_has(&proc.err(), "filter not installed");
+    assert_has(&proc.err(), "the filter isn't set up here");
     install(&sandbox, &repo, &["--portable"]).assert_exit(0);
     sandbox.cli(&repo, &["check", "--require-filter"]).ok();
+    // the old flags still parse
+    sandbox.cli(&repo, &["check", "--rev", "HEAD", "--format", "github"]).run();
+}
+
+#[test]
+fn check_annotates_on_github_actions() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.init_repo("repo");
+    stage_raw(&sandbox, &repo, ".env", DOTENV);
+    let proc = sandbox.cli(&repo, &["check"]).env("GITHUB_ACTIONS", "true").run();
+    no_secret(&proc);
+    proc.assert_exit(1);
+    assert_has(&proc.out(), "::error file=.env,line=2");
+    let proc =
+        sandbox.cli(&repo, &["check", "--format", "text"]).env("GITHUB_ACTIONS", "true").run();
+    assert_lacks(&proc.out(), "::error");
 }
 
 #[test]

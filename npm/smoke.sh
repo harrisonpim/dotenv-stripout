@@ -135,7 +135,7 @@ check() {
   add "$v1"
 
   run install --if-repo || fail "$manager: install --if-repo outside a repository exited $?"
-  [ -z "$(git config --global filter.dotenvstripout.clean)" ] || fail "--if-repo installed globally"
+  [ -z "$(git config --global filter.dotenvstripout.clean)" ] || fail "an install script installed globally"
 
   git init -q
   run install > /dev/null
@@ -165,5 +165,7 @@ node "$sandbox/no-binaries/bin/dotenv-stripout.js" --version 2> /dev/null || sta
 [ "$status" = 3 ] || fail "with no binary, the launcher exited $status, not 3"
 node "$sandbox/no-binaries/bin/dotenv-stripout.js" install --if-repo 2> /dev/null ||
   fail "with no binary, install --if-repo should exit 0"
+npm_lifecycle_event=prepare node "$sandbox/no-binaries/bin/dotenv-stripout.js" install 2> /dev/null ||
+  fail "with no binary, install from a prepare script should exit 0"
 
 echo "all passed: ${managers[*]}"

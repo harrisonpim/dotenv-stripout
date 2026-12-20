@@ -15,7 +15,7 @@ use crate::{emit_err, emit_out, Error};
 
 pub const REGULAR_MODES: &[&str] = &["100644", "100755"];
 pub const MAX_BLOB: usize = 64 * 1024 * 1024;
-// Paths whose filter attribute --require-filter checks, as `status` does.
+// Paths whose filter attribute the setup check reads.
 pub const PROBE_PATHS: &[&[u8]] = &[b".env", b".env.local"];
 pub const ENV_PATHSPECS: &[&str] = &[":(icase)*.env", ":(icase)*.env.*"];
 
@@ -48,6 +48,27 @@ pub enum Format {
     Text,
     /// GitHub Actions workflow commands, which annotate the files.
     Github,
+}
+
+impl Format {
+    /// Annotations on GitHub Actions, else text.
+    fn detect() -> Format {
+        if env::var_os("GITHUB_ACTIONS").is_some_and(|v| v == "true") {
+            Format::Github
+        } else {
+            Format::Text
+        }
+    }
+}
+
+/// How to set the filter up: a pre-commit hook runs this binary from its own
+/// environment, so `dotenv-stripout` may not be a command here.
+fn how_to_install() -> &'static str {
+    if crate::install::which(crate::install::BARE_COMMAND).is_some() {
+        "run `dotenv-stripout install`"
+    } else {
+        "install dotenv-stripout (https://github.com/harrisonpim/dotenv-stripout#install), then run `dotenv-stripout install`"
+    }
 }
 
 /// One thing to report about a file, at a line or about the whole file.
@@ -601,7 +622,8 @@ fn advise_restaging(cwd: &Path, failed: &[Vec<u8>], attributes: &Attributes) -> 
     let restage: Vec<Vec<u8>> = failed.iter().filter(|p| !unmatched.contains(p)).cloned().collect();
     if !restage.is_empty() {
         emit_err(&format!(
-            "  With the filter installed (dotenv-stripout install), re-stage them stripped:\n    git add --renormalize -- {}",
+            "  To strip them, {}, then re-stage them:\n    git add --renormalize -- {}",
+            how_to_install(),
             shell_words(&restage)
         ));
     }
@@ -616,19 +638,19 @@ fn advise_restaging(cwd: &Path, failed: &[Vec<u8>], attributes: &Attributes) -> 
     Ok(())
 }
 
-pub fn run_check(target: &Target, format: Format, require_filter: bool) -> Result<ExitCode, Error> {
+/// `format` None: detect it. Checking the index also says if the filter
+/// isn't set up here, and fails for that too with `require_filter`.
+pub fn run_check(
+    target: &Target,
+    format: Option<Format>,
+    require_filter: bool,
+) -> Result<ExitCode, Error> {
     git::require_version()?;
-    let extra: &[&[u8]] = if require_filter { PROBE_PATHS } else { &[] };
+    let format = format.unwrap_or_else(Format::detect);
+    let staged = matches!(target, Target::Staged);
+    let extra: &[&[u8]] = if require_filter && !staged { PROBE_PATHS } else { &[] };
     let (cwd, failures, attributes) = find_failures(target, extra)?;
     let failed = report(&failures, format);
-
-    let mut problems = Vec::new();
-    if require_filter {
-        problems = crate::status::driver_problems(&cwd, &attributes)?;
-        for problem in &problems {
-            emit_err(&format!("dotenv-stripout: filter not installed: {problem}"));
-        }
-    }
 
     if !failed.is_empty() {
         let noun = if failed.len() == 1 { "file holds" } else { "files hold" };
@@ -658,7 +680,22 @@ pub fn run_check(target: &Target, format: Format, require_filter: bool) -> Resul
             }
         }
     }
-    Ok(if failed.is_empty() && problems.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+
+    let problems = if staged {
+        crate::setup::problems_here(&cwd)?
+    } else if require_filter {
+        crate::setup::driver_problems(&cwd, &attributes)?
+    } else {
+        Vec::new()
+    };
+    if let Some(first) = problems.first() {
+        emit_err(&format!(
+            "dotenv-stripout: the filter isn't set up here ({first}): {}",
+            how_to_install()
+        ));
+    }
+    let set_up = problems.is_empty() || !require_filter;
+    Ok(if failed.is_empty() && set_up { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
 #[cfg(test)]

@@ -1,24 +1,14 @@
-//! status: is the filter effectively installed?
+//! Is the filter set up here? The quick checks `check` and the overview
+//! make, and the command locations that `install` warns may disappear.
 
 use std::env;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
 
-use crate::attributes::{has_block, read_file, realpath};
-use crate::check::{self, Attributes};
-use crate::git::{self, At, Outside, Repo};
-use crate::install::{
-    is_executable, needs_quoting, probe, probe_checkout, which, PROCESS_ARGUMENT,
-};
-use crate::store::Store;
-use crate::{emit_err, emit_out, warn, Error};
-
-pub struct Diagnosis {
-    pub protected: bool,
-    pub lines: Vec<String>,
-    pub warnings: Vec<String>,
-    pub problems: Vec<String>,
-}
+use crate::attributes::realpath;
+use crate::check::{Attributes, PROBE_PATHS};
+use crate::git::{self, At};
+use crate::install::{is_executable, needs_quoting, which};
+use crate::Error;
 
 /// Split words as a POSIX shell would (quotes and backslashes; no comments).
 pub fn shlex_split(text: &str) -> Option<Vec<String>> {
@@ -116,7 +106,15 @@ pub fn shown(value: &str) -> String {
     }
 }
 
-/// Quick checks for `check --require-filter`.
+/// What stops `git add` stripping .env files in this work tree, whose
+/// .gitattributes may not be staged yet.
+pub fn problems_here(top: &Path) -> Result<Vec<String>, Error> {
+    let paths: Vec<Vec<u8>> = PROBE_PATHS.iter().map(|p| p.to_vec()).collect();
+    let attributes = git::check_attr(&paths, At::dir(top), &[])?;
+    driver_problems(top, &attributes)
+}
+
+/// What stops the filter working, given the attributes of `PROBE_PATHS`.
 pub fn driver_problems(cwd: &Path, attributes: &Attributes) -> Result<Vec<String>, Error> {
     let at = At::dir(cwd);
     let mut problems = Vec::new();
@@ -124,10 +122,9 @@ pub fn driver_problems(cwd: &Path, attributes: &Attributes) -> Result<Vec<String
     match values.last() {
         None => problems.push(format!("no filter.{}.clean command is configured", git::DRIVER)),
         Some(last) => {
-            let found = command_program(&last.value).and_then(|p| resolve_program(&p, cwd));
+            let found = command_program(last).and_then(|p| resolve_program(&p, cwd));
             if found.is_none() {
-                problems
-                    .push(format!("the filter command's program cannot be found: {}", last.value));
+                problems.push(format!("the filter command's program cannot be found: {last}"));
             }
         }
     }
@@ -150,178 +147,6 @@ pub fn driver_problems(cwd: &Path, attributes: &Attributes) -> Result<Vec<String
         }
     }
     Ok(problems)
-}
-
-/// What to run about attributes that select the filter with no driver,
-/// depending on where they come from (`repo` None: --global).
-fn half_install_advice(repo: Option<&Repo>) -> Result<String, Error> {
-    let Some(repo) = repo else {
-        return Ok("Run `dotenv-stripout install --global` (or `dotenv-stripout uninstall --global` to remove the attributes).".into());
-    };
-    let default =
-        "Run `dotenv-stripout install` (or `dotenv-stripout uninstall` to remove the attributes)."
-            .to_string();
-    if has_block(read_file(&git::local_attributes_path(repo)?)?.as_deref()) {
-        return Ok(default);
-    }
-    if has_block(read_file(&git::shared_attributes_path(repo))?.as_deref()) {
-        return Ok("The attributes come from this repository's .gitattributes: run `dotenv-stripout install` to define the driver.".into());
-    }
-    let global_path = git::global_attributes_path(Some(&repo.toplevel))?;
-    if has_block(read_file(&global_path)?.as_deref()) {
-        return Ok(format!(
-            "The attributes come from your global attributes file {}: run `dotenv-stripout install --global` (or `dotenv-stripout uninstall --global` to remove them).",
-            global_path.display()
-        ));
-    }
-    Ok(default)
-}
-
-#[derive(Default)]
-struct Report {
-    lines: Vec<String>,
-    warnings: Vec<String>,
-    problems: Vec<String>,
-}
-
-pub fn diagnose(global_scope: bool) -> Result<Diagnosis, Error> {
-    git::require_version()?;
-    let mut report = Report::default();
-    if global_scope {
-        let outside = Outside::new()?;
-        let scratch = outside.path.join("repo");
-        let init = [
-            git::os_string("init"),
-            "-q".into(),
-            "--template=".into(),
-            scratch.clone().into_os_string(),
-        ];
-        git::run(&init, git::At { cwd: None, outside: Some(&outside) }, None)?;
-        diagnose_in(&scratch, outside.at_dir(&scratch), None, &mut report)?;
-    } else {
-        let repo = git::require_repo()?;
-        report.lines.push(format!("repository: {}", repo.toplevel.display()));
-        diagnose_in(&repo.toplevel, At::dir(&repo.toplevel), Some(&repo), &mut report)?;
-    }
-    Ok(Diagnosis {
-        protected: report.problems.is_empty(),
-        lines: report.lines,
-        warnings: report.warnings,
-        problems: report.problems,
-    })
-}
-
-/// Fill in the diagnosis for a repository, or (`repo` None) for the global
-/// configuration seen from a scratch repository at `cwd`.
-fn diagnose_in(cwd: &Path, at: At, repo: Option<&Repo>, report: &mut Report) -> Result<(), Error> {
-    let global_scope = repo.is_none();
-    let rerun =
-        if global_scope { "dotenv-stripout install --global" } else { "dotenv-stripout install" };
-    let probe_paths: Vec<Vec<u8>> = check::PROBE_PATHS.iter().map(|p| p.to_vec()).collect();
-    let attributes = git::check_attr(&probe_paths, at, &[])?;
-    let attribute = |p: &[u8]| attributes.get(p).map(String::as_str);
-    let assigned: Vec<&[u8]> =
-        check::PROBE_PATHS.iter().copied().filter(|p| attribute(p) == Some(git::DRIVER)).collect();
-    let mut values = git::config_values(&format!("{}.clean", git::SECTION), at)?;
-    if global_scope {
-        values.retain(|v| matches!(v.scope.as_str(), "global" | "system" | "command"));
-    }
-    if values.is_empty() && !assigned.is_empty() {
-        report.problems.push(format!(
-            "CRITICAL: half-installed: attributes select the {} filter, but no filter driver is defined, so git commits .env files unfiltered. {}",
-            git::DRIVER,
-            half_install_advice(repo)?
-        ));
-        return Ok(());
-    }
-    if values.is_empty() {
-        report.problems.push(format!("not installed: run `{rerun}`"));
-        return Ok(());
-    }
-    let mut processes = git::config_values(&format!("{}.process", git::SECTION), at)?;
-    if global_scope {
-        processes.retain(|v| matches!(v.scope.as_str(), "global" | "system" | "command"));
-    }
-    // git runs the process when there is one; the clean command is then only
-    // for clients that don't speak its protocol.
-    match processes.last() {
-        Some(process) if process.value.trim_end().ends_with(PROCESS_ARGUMENT) => {
-            check_command(cwd, &processes, "filter process", report);
-            report.lines.push(format!(
-                "clean command, for other clients: {}",
-                values[values.len() - 1].value
-            ));
-            report_restore(repo, report)?;
-        }
-        Some(process) => {
-            check_command(cwd, &values, "filter command", report);
-            report.warnings.push(format!(
-                "filter.{}.process is set ({}); git runs it instead of the clean command",
-                git::DRIVER,
-                process.value
-            ));
-        }
-        None => {
-            check_command(cwd, &values, "filter command", report);
-            report.lines.push(format!(
-                "restore: off (git writes the committed template over your .env files; `{rerun}` turns it on)"
-            ));
-        }
-    }
-    let required = git::config_get(&format!("{}.required", git::SECTION), at)?;
-    if git::parse_bool(required.as_deref()) == Some(true) {
-        report.lines.push("required: true".into());
-    } else {
-        report.problems.push(format!(
-            "filter.{}.required is not true: if the filter fails, git commits the file unfiltered. Run `{rerun}`.",
-            git::DRIVER
-        ));
-    }
-    for path in check::PROBE_PATHS {
-        let name = String::from_utf8_lossy(path);
-        let value = attribute(path).unwrap_or("unspecified");
-        if value == git::DRIVER {
-            continue;
-        }
-        if value == "unset" && !assigned.is_empty() {
-            // a deliberate exemption
-            report.warnings.push(format!(
-                "{name} is exempt (-filter): git commits it as it is, values included"
-            ));
-            continue;
-        }
-        report.problems.push(format!(
-            "{name} is not assigned filter={} (it is {}): run `{rerun}`",
-            git::DRIVER,
-            shown(value)
-        ));
-    }
-    if !assigned.is_empty() {
-        let names: Vec<String> =
-            assigned.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect();
-        report.lines.push(format!("attributes: {} -> filter={}", names.join(", "), git::DRIVER));
-    }
-    match probe(at)? {
-        None => report.lines.push("probe: K=v is committed as K=".into()),
-        Some(result) => report.problems.push(format!("probe failed: {result}")),
-    }
-    if let Some(result) = probe_checkout(at)? {
-        report.problems.push(format!("probe failed: {result}"));
-    }
-    Ok(())
-}
-
-/// Where values are saved.
-fn report_restore(repo: Option<&Repo>, report: &mut Report) -> Result<(), Error> {
-    let line = match repo {
-        Some(repo) => {
-            let store = Store::find(&repo.toplevel)?;
-            format!("restore: on (values saved in {})", store.shown(store.dir()))
-        }
-        None => "restore: on (each repository saves values in .git/dotenv-stripout/)".into(),
-    };
-    report.lines.push(line);
-    Ok(())
 }
 
 fn normcase(path: &Path) -> String {
@@ -415,61 +240,6 @@ pub fn temporary_location(path: &Path) -> Option<&'static str> {
     None
 }
 
-/// Check the command git runs, named by `label` ("filter command").
-fn check_command(cwd: &Path, values: &[git::ConfigValue], label: &str, report: &mut Report) {
-    let Some(effective) = values.last() else {
-        return;
-    };
-    report.lines.push(format!(
-        "{label}: {}  ({} config, {})",
-        effective.value, effective.scope, effective.origin
-    ));
-    if matches!(effective.scope.as_str(), "local" | "worktree")
-        && values.iter().any(|v| v.scope == "global")
-    {
-        report.warnings.push(format!(
-            "this repository's own {label} overrides your global one: {}",
-            effective.value
-        ));
-    }
-    let program = command_program(&effective.value).filter(|p| !p.is_empty());
-    let found = program.as_deref().and_then(|p| resolve_program(p, cwd));
-    let (Some(program), Some(found)) = (program.as_deref(), found) else {
-        report.problems.push(format!(
-            "the {label}'s program cannot be found: {} (recorded on another machine, or uninstalled?)",
-            program.as_deref().unwrap_or(&effective.value)
-        ));
-        return;
-    };
-    let judged = if Path::new(program).is_absolute() { PathBuf::from(program) } else { found };
-    if let Some(reason) = temporary_location(&judged) {
-        report.warnings.push(format!(
-            "the {label} is in {reason}; it may disappear. Reinstall from a permanent install (e.g. `uv tool install dotenv-stripout`)."
-        ));
-    }
-}
-
-pub fn status(global_scope: bool) -> Result<ExitCode, Error> {
-    let diagnosis = diagnose(global_scope)?;
-    let which = if global_scope { "global: all repositories" } else { "this repository" };
-    emit_out(&format!("dotenv-stripout status ({which})"));
-    for line in &diagnosis.lines {
-        emit_out(&format!("  {line}"));
-    }
-    for warning in &diagnosis.warnings {
-        warn(warning, &[]);
-    }
-    for problem in &diagnosis.problems {
-        if problem.starts_with("CRITICAL") {
-            emit_err(problem);
-        } else {
-            emit_err(&format!("problem: {problem}"));
-        }
-    }
-    emit_out(if diagnosis.protected { "protected" } else { "NOT protected" });
-    Ok(if diagnosis.protected { ExitCode::SUCCESS } else { ExitCode::FAILURE })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,7 +310,7 @@ mod tests {
 
     #[test]
     fn honours_cache_and_temp_variables() {
-        in_sandbox("status::tests::honours_cache_and_temp_variables", |_| {
+        in_sandbox("setup::tests::honours_cache_and_temp_variables", |_| {
             // Roots outside the real temp dir, so only the variables can match.
             let cached = Path::new("/dotenv-stripout-cache/x/bin/d");
             assert_eq!(temporary_location(cached), None);
@@ -558,7 +328,7 @@ mod tests {
     #[test]
     fn judges_a_symlink_where_it_is() {
         use std::fs;
-        in_sandbox("status::tests::judges_a_symlink_where_it_is", |sandbox| {
+        in_sandbox("setup::tests::judges_a_symlink_where_it_is", |sandbox| {
             let (temp, stable) = (sandbox.root.join("temp"), sandbox.root.join("stable"));
             fs::create_dir_all(temp.join("bin")).unwrap();
             fs::create_dir(&stable).unwrap();

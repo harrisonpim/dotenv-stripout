@@ -35,8 +35,9 @@ function findBinary() {
 const binary = findBinary();
 if (!binary) {
   console.error(`dotenv-stripout: there is no binary for ${platform}; see https://github.com/harrisonpim/dotenv-stripout#install`);
-  // --if-repo is for prepare scripts, which must not fail an install.
-  process.exit(args.includes("--if-repo") ? 0 : 3);
+  // An install script (prepare, postinstall) must not fail the npm install.
+  const installScript = ["prepare", "preinstall", "install", "postinstall"].includes(process.env.npm_lifecycle_event);
+  process.exit(args.includes("--if-repo") || (installScript && args[0] === "install") ? 0 : 3);
 }
 
 // Lets install record the binary as the filter, rather than this launcher

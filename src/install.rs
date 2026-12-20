@@ -11,7 +11,7 @@ use crate::attributes::{
 };
 use crate::check::{self, display_path};
 use crate::git::{self, At, Outside, Repo};
-use crate::status::shown;
+use crate::setup::{command_program, shown, temporary_location};
 use crate::store::Store;
 use crate::{emit_err, emit_out, warn, Error};
 
@@ -148,14 +148,6 @@ pub enum Scope {
 }
 
 impl Scope {
-    fn option(self) -> &'static str {
-        match self {
-            Scope::Local => "--local",
-            Scope::Global => "--global",
-            Scope::Shared => "--shared",
-        }
-    }
-
     /// The `git config` flag for the file that holds the driver.
     fn config_flag(self) -> &'static str {
         if self == Scope::Global {
@@ -165,15 +157,20 @@ impl Scope {
         }
     }
 
-    /// `driver_only`: no scope flag, and the committed .gitattributes has the block.
-    fn describe(self, driver_only: bool) -> &'static str {
+    fn describe(self) -> &'static str {
         match self {
-            _ if driver_only => {
-                "for this repository (the filter driver only: the attributes come from the committed .gitattributes)"
-            }
             Scope::Global => "for all your repositories (--global)",
-            Scope::Shared => "for this repository and your team (--shared, via .gitattributes)",
-            Scope::Local => "for this repository (--local)",
+            Scope::Shared => "for this repository (via .gitattributes)",
+            Scope::Local => "for this repository, for you only (--local)",
+        }
+    }
+
+    /// The command that uninstalls this scope.
+    fn uninstall_command(self) -> &'static str {
+        match self {
+            Scope::Global => "dotenv-stripout uninstall --global",
+            Scope::Shared => "dotenv-stripout uninstall",
+            Scope::Local => "dotenv-stripout uninstall --local",
         }
     }
 }
@@ -304,43 +301,30 @@ fn probe_outside() -> Result<Option<String>, Error> {
 
 // --- install -----------------------------------------------------------------
 
-/// Is the current block in .gitattributes, committed and in the work tree?
-/// Then a plain `install` defines only the driver, keeping team exemptions.
-fn follows_shared(repo: &Repo) -> Result<bool, Error> {
-    if !has_current_block(read_file(&git::shared_attributes_path(repo))?.as_deref()) {
-        return Ok(false);
+/// The scope of an install with no scope flag: .gitattributes, unless an
+/// install from before 0.12 put the block in .git/info/attributes, which
+/// stays private.
+fn default_scope(local_path: Option<&Path>) -> Result<Scope, Error> {
+    let Some(local_path) = local_path else { return Ok(Scope::Shared) };
+    if !has_block(read_file(local_path)?.as_deref()) {
+        return Ok(Scope::Shared);
     }
-    let proc =
-        git::try_run(&["cat-file", "blob", "HEAD:.gitattributes"], At::dir(&repo.toplevel), None)?;
-    Ok(proc.status.success() && has_current_block(Some(&proc.stdout)))
+    emit_out(&format!(
+        "note: {} has the dotenv-stripout block from an earlier install, so this install stays private to you. To share it with your team instead, run `dotenv-stripout uninstall --local && dotenv-stripout install`.",
+        local_path.display()
+    ));
+    Ok(Scope::Local)
 }
 
-/// Whether an install with no scope flag should define only the driver,
-/// saying so if it does.
-fn driver_only(repo: Option<&Repo>, local_path: Option<&Path>) -> Result<bool, Error> {
-    let follows = match repo {
-        Some(repo) => follows_shared(repo)?,
-        None => false,
-    };
-    if !follows {
-        return Ok(false);
-    }
-    emit_out(
-        "note: this repository's committed .gitattributes has the current dotenv-stripout block, so install only defines the filter driver here (no block in .git/info/attributes; pass --local to write one anyway)",
-    );
-    if let Some(local_path) = local_path {
-        if has_block(read_file(local_path)?.as_deref()) {
-            emit_out(&format!(
-                "note: {} still has a dotenv-stripout block from an earlier install, which overrides exemptions in .gitattributes; remove it with `dotenv-stripout uninstall --local`",
-                local_path.display()
-            ));
-        }
-    }
-    Ok(true)
+/// Run by an npm install script, such as a `prepare` script, where install
+/// must not fail and must not change tracked files.
+fn run_by_npm_install() -> bool {
+    let event = env::var("npm_lifecycle_event").unwrap_or_default();
+    matches!(event.as_str(), "prepare" | "preinstall" | "install" | "postinstall")
 }
 
 /// The repository (None outside one, for --global), or Ok(Err(())) when
-/// --if-repo finds nothing to install into.
+/// an npm install script finds nothing to install into.
 fn find_repo_for_install(
     scope: Option<Scope>,
     if_repo: bool,
@@ -349,7 +333,7 @@ fn find_repo_for_install(
         if !if_repo {
             return Err(error);
         }
-        emit_out(&format!("dotenv-stripout: {error}; not installing (--if-repo)"));
+        emit_out(&format!("dotenv-stripout: {error}; not installing"));
         return Ok(Err(()));
     }
     let repo = match git::find_repo(None) {
@@ -357,18 +341,13 @@ fn find_repo_for_install(
         Err(error) if if_repo => {
             // e.g. git refuses a repository it calls dubiously owned
             let first = error.message().lines().next().unwrap_or_default().to_string();
-            warn(
-                &format!(
-                    "could not detect a git repository here ({first}); not installing (--if-repo)"
-                ),
-                &[],
-            );
+            warn(&format!("could not detect a git repository here ({first}); not installing"), &[]);
             return Ok(Err(()));
         }
         Err(error) => return Err(error),
     };
     if repo.is_none() && if_repo {
-        emit_out("dotenv-stripout: not inside a git work tree; nothing to install (--if-repo)");
+        emit_out("dotenv-stripout: not inside a git work tree; nothing to install");
         return Ok(Err(()));
     }
     if repo.is_none() && scope != Some(Scope::Global) {
@@ -386,38 +365,34 @@ fn attributes_path(scope: Scope, repo: Option<&Repo>) -> Result<PathBuf, Error> 
     }
 }
 
-/// `scope` is None for no scope flag: local, unless the committed
-/// .gitattributes already has the block.
+/// `scope` is None for no scope flag: see `default_scope`. `if_repo` is what
+/// an npm install script gets anyway.
 pub struct InstallOptions {
     pub scope: Option<Scope>,
     pub portable: bool,
     pub command: Option<String>,
     pub if_repo: bool,
-    pub dry_run: bool,
 }
 
 pub fn install(options: &InstallOptions) -> Result<(), Error> {
-    if options.dry_run {
-        emit_out("dry run: nothing will be changed");
-    }
-    let Ok(repo) = find_repo_for_install(options.scope, options.if_repo)? else {
+    let automated = options.if_repo || run_by_npm_install();
+    let Ok(repo) = find_repo_for_install(options.scope, automated)? else {
         return Ok(());
     };
     let repo = repo.as_ref();
 
     let recorded = choose_command(options.command.as_deref(), options.portable)?;
+    warn_if_temporary(&recorded);
     let local_path = match repo {
         Some(repo) => Some(git::local_attributes_path(repo)?),
         None => None,
     };
-    let (scope, driver_only) = match options.scope {
-        Some(scope) => (scope, false),
-        None if driver_only(repo, local_path.as_deref())? => (Scope::Shared, true),
-        None => (Scope::Local, false),
+    let scope = match options.scope {
+        Some(scope) => scope,
+        None => default_scope(local_path.as_deref())?,
     };
     let target = attributes_path(scope, repo)?;
-    let write =
-        planned_write(&target, local_path.as_deref(), options.if_repo && scope == Scope::Shared)?;
+    let write = planned_write(&target, local_path.as_deref(), automated && scope == Scope::Shared)?;
 
     let flag = scope.config_flag();
     let cwd = repo.map(|r| r.toplevel.as_path());
@@ -432,11 +407,6 @@ pub fn install(options: &InstallOptions) -> Result<(), Error> {
     let config_changes: Vec<(&str, &str)> =
         desired.into_iter().filter(|(k, v)| values(&before, k) != [v.to_string()]).collect();
     let change = write.filter(|w| w.old.as_deref() != Some(w.new.as_slice()));
-
-    if options.dry_run {
-        preview(repo, scope, driver_only, &config_changes, change.as_ref())?;
-        return Ok(());
-    }
 
     apply(flag, cwd, &before, &config_changes, change.as_ref())?;
     let problem = match repo {
@@ -461,12 +431,12 @@ pub fn install(options: &InstallOptions) -> Result<(), Error> {
     }
 
     if !config_changes.is_empty() || change.is_some() {
-        emit_out(&format!("installed dotenv-stripout {}", scope.describe(driver_only)));
+        emit_out(&format!("installed dotenv-stripout {}", scope.describe()));
         if let Some(change) = &change {
             emit_out(&format!("  attributes: {}", change.path.display()));
         }
     } else {
-        emit_out(&format!("dotenv-stripout is already installed {}", scope.describe(driver_only)));
+        emit_out(&format!("dotenv-stripout is already installed {}", scope.describe()));
     }
     emit_out(&format!("  filter command: {recorded}"));
     emit_out("  self-test passed: K=v is committed as K=");
@@ -483,39 +453,34 @@ pub fn install(options: &InstallOptions) -> Result<(), Error> {
     if scope == Scope::Global {
         global_notes(repo, &recorded, options.command.is_none() && !options.portable)?;
     }
+    if let (Some(repo), Some(change)) = (repo, &change) {
+        if change.path == git::shared_attributes_path(repo) {
+            emit_out("Commit .gitattributes so that your teammates' `dotenv-stripout install` picks it up.");
+        }
+    }
     if let Some(repo) = repo {
         report_attributes(repo)?;
-        report_index(repo, false)?;
+        report_index(repo)?;
     }
     Ok(())
 }
 
-fn preview(
-    repo: Option<&Repo>,
-    scope: Scope,
-    driver_only: bool,
-    config_changes: &[(&str, &str)],
-    change: Option<&FileWrite>,
-) -> Result<(), Error> {
-    let place = if scope == Scope::Global { "global" } else { "local" };
-    for (key, value) in config_changes {
-        emit_out(&format!("would set {}.{key} = {value} ({place} config)", git::SECTION));
+/// A recorded path that a cache or temporary directory holds stops working
+/// when it is cleaned, and git then refuses to stage .env files.
+fn warn_if_temporary(recorded: &str) {
+    let program = command_program(recorded).unwrap_or_else(|| recorded.to_string());
+    if let Some(reason) = temporary_location(Path::new(&program)) {
+        warn(
+            &format!(
+                "the filter command is in {reason}; it may disappear. Install dotenv-stripout permanently (e.g. `uv tool install dotenv-stripout`), then run `dotenv-stripout install` again."
+            ),
+            &[],
+        );
     }
-    if let Some(change) = change {
-        let verb = if change.old.is_some() { "update" } else { "create" };
-        emit_out(&format!("would {verb} {} with the dotenv-stripout block", change.path.display()));
-    }
-    if config_changes.is_empty() && change.is_none() {
-        emit_out(&format!("already installed {}: nothing to change", scope.describe(driver_only)));
-    }
-    if let Some(repo) = repo {
-        report_index(repo, true)?;
-    }
-    Ok(())
 }
 
-/// The attribute file to write, if any. `verify_only`: --if-repo never
-/// rewrites .gitattributes.
+/// The attribute file to write, if any. `verify_only`: an npm install
+/// script never rewrites .gitattributes.
 fn planned_write(
     target: &Path,
     local_path: Option<&Path>,
@@ -527,11 +492,11 @@ fn planned_write(
         return Ok(Some(FileWrite { path: target.to_path_buf(), old: current, new }));
     }
     if has_current_block(current.as_deref()) {
-        emit_out(".gitattributes has the current dotenv-stripout block (verified; --if-repo never rewrites it)");
+        emit_out(".gitattributes has the current dotenv-stripout block");
         return Ok(None);
     }
     warn(
-        ".gitattributes lacks the current dotenv-stripout block, and --if-repo never rewrites it: run `dotenv-stripout install --shared` and commit .gitattributes. Until then the block is installed locally (.git/info/attributes).",
+        ".gitattributes lacks the current dotenv-stripout block, and an npm install script never rewrites it: run `dotenv-stripout install` and commit .gitattributes. Until then the block is installed for you only (.git/info/attributes).",
         &[],
     );
     let local_path = local_path.ok_or_else(|| Error::env(NOT_A_REPO))?;
@@ -678,20 +643,15 @@ fn stale_paths(repo: &Repo) -> Result<Vec<Vec<u8>>, Error> {
         .collect())
 }
 
-fn report_index(repo: &Repo, dry_run: bool) -> Result<(), Error> {
+fn report_index(repo: &Repo) -> Result<(), Error> {
     let paths = stale_paths(repo)?;
     if !paths.is_empty() {
         warn(
             "these files are staged or committed with values, and the index still holds them:",
             &paths,
         );
-        let lead = if dry_run {
-            "After installing, re-stage them stripped with"
-        } else {
-            "Re-stage them stripped"
-        };
         emit_err(&format!(
-            "  {lead} (your working-tree files are not changed):\n    git add --renormalize -- {}",
+            "  Re-stage them stripped (your working-tree files are not changed):\n    git add --renormalize -- {}",
             check::shell_words(&paths)
         ));
     }
@@ -736,14 +696,26 @@ fn global_notes(repo: Option<&Repo>, command: &str, by_default: bool) -> Result<
 
 // --- uninstall ---------------------------------------------------------------
 
+/// With no scope flag, undo what `install` with none did.
 pub fn uninstall(scope: Option<Scope>) -> Result<(), Error> {
-    let scope = scope.unwrap_or(Scope::Local);
     git::require_version()?;
     let repo = git::find_repo(None)?;
-    if repo.is_none() && scope != Scope::Global {
+    if repo.is_none() && scope != Some(Scope::Global) {
         return Err(Error::env(NOT_A_REPO));
     }
     let repo = repo.as_ref();
+    let scope = match (scope, repo) {
+        (Some(scope), _) => scope,
+        (None, Some(repo)) => {
+            let local = read_file(&git::local_attributes_path(repo)?)?;
+            if has_block(local.as_deref()) {
+                Scope::Local
+            } else {
+                Scope::Shared
+            }
+        }
+        (None, None) => unreachable!("checked above"),
+    };
     let removed_block = remove_block(scope, &attributes_path(scope, repo)?)?;
     let flag = scope.config_flag();
     let cwd = repo.map(|r| r.toplevel.as_path());
@@ -758,10 +730,10 @@ pub fn uninstall(scope: Option<Scope>) -> Result<(), Error> {
     if !read_section(flag, cwd)?.is_empty() {
         match keep_for {
             Some(keep_for) => emit_out(&format!(
-                "kept the local filter driver: {} still assigns filter={} (without the driver git would commit .env files unfiltered). Run `dotenv-stripout uninstall {}` to remove that too.",
+                "kept the local filter driver: {} still assigns filter={} (without the driver git would commit .env files unfiltered). Run `{}` to remove that too.",
                 keep_for.display(),
                 git::DRIVER,
-                other_scope.option()
+                other_scope.uninstall_command()
             )),
             None => {
                 remove_driver(flag, cwd)?;
@@ -771,7 +743,7 @@ pub fn uninstall(scope: Option<Scope>) -> Result<(), Error> {
         }
     }
     if !removed_block {
-        emit_out(&format!("nothing to uninstall {}", scope.describe(false)));
+        emit_out(&format!("nothing to uninstall {}", scope.describe()));
     }
     note_saved_values(repo)
 }
@@ -805,6 +777,9 @@ fn remove_block(scope: Scope, target: &Path) -> Result<bool, Error> {
         format!("removed the dotenv-stripout block from {}", target.display())
     };
     emit_out(&message);
+    if scope == Scope::Shared {
+        emit_out("Commit .gitattributes to stop the filter for your team too.");
+    }
     Ok(true)
 }
 
