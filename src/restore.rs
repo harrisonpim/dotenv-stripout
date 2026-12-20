@@ -9,6 +9,7 @@
 //! assert_eq!(restored.skipped, 0);
 //! ```
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::strip::{trace, Slot, Traced};
@@ -26,25 +27,65 @@ pub struct Restored {
 const BUDGET: usize = 16 << 20;
 
 /// Fill the values in `blob`, a stripped file, from `saved`, the same file as
-/// it was last staged. Never fails, and the output always strips back to
-/// `blob`: git sees no change, and nothing new can reach a commit.
+/// it was last staged. Never fails, and the output always strips to what
+/// `blob` strips to: git sees no change, and nothing new can reach a commit.
 ///
 /// Values go back only into a fully stripped blob, and only into an empty
-/// assignment with the same key, so a committed file cannot steer them.
+/// assignment with the same key, so a committed file cannot steer them. The
+/// conflict markers of a merge are the one thing a blob may hold besides:
+/// they go back where they were.
 pub fn restore(blob: &[u8], saved: &[u8]) -> Restored {
     let traced = trace(saved);
     if traced.result.output == blob {
         return Restored { output: saved.to_vec(), skipped: 0 };
     }
     let total = traced.cuts.len();
-    let target = trace(blob);
-    if total == 0 || target.result.output != blob {
+    let (body, markers) = set_aside_conflict_markers(blob);
+    let target = trace(&body);
+    if total == 0 || target.result.output != *body {
         return Restored { output: blob.to_vec(), skipped: total };
     }
-    let inserts = placements(blob, saved, &traced, &target.slots);
-    let kept = verified(blob, inserts);
-    let output = splice(blob, &kept);
-    Restored { output, skipped: total - kept.len() }
+    let inserts = placements(&body, saved, &traced, &target.slots);
+    let want = if markers.is_empty() {
+        Cow::Borrowed(blob)
+    } else {
+        Cow::Owned(trace(blob).result.output)
+    };
+    let kept = verified(&Spliced { body: &body, markers: &markers, want: &want }, inserts);
+    let skipped = total - kept.len();
+    let output = splice(&body, &[markers, kept].concat());
+    Restored { output, skipped }
+}
+
+/// `blob` without the lines git writes around a merge conflict, and those
+/// lines as inserts that put them back.
+fn set_aside_conflict_markers(blob: &[u8]) -> (Cow<'_, [u8]>, Vec<Insert<'_>>) {
+    let mut body = Vec::new();
+    let mut markers = Vec::new();
+    for line in blob.split_inclusive(|&c| c == b'\n') {
+        if is_conflict_marker(line) {
+            markers.push(Insert { at: body.len(), bytes: line });
+        } else {
+            body.extend_from_slice(line);
+        }
+    }
+    if markers.is_empty() {
+        return (Cow::Borrowed(blob), markers);
+    }
+    (Cow::Owned(body), markers)
+}
+
+/// `<<<<<<< ours`, `||||||| base`, `=======` or `>>>>>>> theirs`.
+fn is_conflict_marker(line: &[u8]) -> bool {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    match line {
+        b"=======" => true,
+        [c @ (b'<' | b'>' | b'|'), ..] if line.len() >= 7 => {
+            line[..7].iter().all(|b| b == c) && matches!(line.get(7), None | Some(b' '))
+        }
+        _ => false,
+    }
 }
 
 /// A saved value and where in the blob it goes.
@@ -170,28 +211,42 @@ fn line_starts(data: &[u8]) -> Vec<usize> {
     std::iter::once(0).chain(after_lf).collect()
 }
 
-/// The inserts that keep the output stripping back to `blob`: all of them if
-/// they can, or else each one that can, tried in saved order.
-fn verified<'a>(blob: &[u8], inserts: Vec<Insert<'a>>) -> Vec<Insert<'a>> {
-    if strips_to(blob, &inserts) {
+/// The blob as restore rebuilds it: the body, its conflict markers put back
+/// (first, so a value placed where one was goes after it), and what the
+/// whole must strip to.
+struct Spliced<'a> {
+    body: &'a [u8],
+    markers: &'a [Insert<'a>],
+    want: &'a [u8],
+}
+
+impl Spliced<'_> {
+    fn strips_back(&self, inserts: &[Insert]) -> bool {
+        let all = [self.markers, inserts].concat();
+        trace(&splice(self.body, &all)).result.output == self.want
+    }
+}
+
+/// The inserts that keep the output stripping back to the blob: all of them
+/// if they can, or else each one that can, tried in saved order. Markers can
+/// change how the lines around them strip, so the check includes them.
+fn verified<'a>(spliced: &Spliced, inserts: Vec<Insert<'a>>) -> Vec<Insert<'a>> {
+    if spliced.strips_back(&inserts) {
         return inserts;
     }
-    let size = blob.len() + inserts.iter().map(|insert| insert.bytes.len()).sum::<usize>();
+    let size = spliced.body.len()
+        + [spliced.markers, &inserts].concat().iter().map(|i| i.bytes.len()).sum::<usize>();
     if inserts.len().saturating_mul(size) > BUDGET {
         return Vec::new();
     }
     let mut kept = Vec::with_capacity(inserts.len());
     for insert in inserts {
         kept.push(insert);
-        if !strips_to(blob, &kept) {
+        if !spliced.strips_back(&kept) {
             kept.pop();
         }
     }
     kept
-}
-
-fn strips_to(blob: &[u8], inserts: &[Insert]) -> bool {
-    trace(&splice(blob, inserts)).result.output == blob
 }
 
 /// `blob` with each insert's bytes at its offset; ties keep saved order.
@@ -302,6 +357,22 @@ mod tests {
         // Its cut once ran one byte past the end of the saved file.
         assert_eq!(restored(b"NEW=\n", b"AA"), ("NEW=\n".into(), 1));
         assert_eq!(restore(b"", b"AA").output, b"AA");
+    }
+
+    #[test]
+    fn values_go_back_between_conflict_markers() {
+        let blob =
+            b"API_KEY=\n<<<<<<< HEAD\nBOB=\n||||||| base\n=======\nALICE=\n>>>>>>> origin/main\n";
+        let restored = restore(blob, b"API_KEY=bob\nBOB=2\nALICE=3\n");
+        assert_eq!(
+            String::from_utf8_lossy(&restored.output),
+            "API_KEY=bob\n<<<<<<< HEAD\nBOB=2\n||||||| base\n=======\nALICE=3\n>>>>>>> origin/main\n"
+        );
+        assert_eq!(restored.skipped, 0);
+        assert_eq!(strip(&restored.output).output, strip(blob).output);
+        // Markers are set aside only whole: other lines still mean unstripped.
+        assert_eq!(restore(b"A=\n<<<<<<<x\n", b"A=1\n").output, b"A=\n<<<<<<<x\n");
+        assert_eq!(restore(b"A=\n<<<<<<< x\nB=2\n", b"A=1\n").skipped, 1);
     }
 
     #[test]

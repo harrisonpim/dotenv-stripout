@@ -5,8 +5,9 @@
 //! config and the global git config. Every command a test runs goes through
 //! [`Sandbox::cli`] or [`Sandbox::git`], which point HOME, XDG_CONFIG_HOME and
 //! GIT_CONFIG_GLOBAL into the sandbox, ignore system config and attributes,
-//! drop any inherited `GIT_*` variable, and put the binary under test first on
-//! PATH (git runs the filter by its bare name after `install --portable`).
+//! drop any inherited `GIT_*` variable and `CI` (which turns saving values
+//! off), and put the binary under test first on PATH (git runs the filter by
+//! its bare name after `install --portable`).
 
 #![allow(dead_code)] // each test crate uses a different part of this
 
@@ -86,6 +87,7 @@ impl Sandbox {
             }
         }
         command
+            .env_remove("CI")
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("XDG_CONFIG_HOME", &self.xdg)

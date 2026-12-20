@@ -22,7 +22,9 @@ mod attributes;
 mod check;
 mod git;
 mod install;
+mod process;
 mod status;
+mod store;
 
 /// Why a command failed.
 #[derive(Debug)]
@@ -97,9 +99,13 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Vec<OsString>) -> ExitCode {
-    // git runs the filter once per staged file, so it skips everything else.
+    // git runs the filter once per staged file (or per command, for the
+    // process), so it skips everything else.
     if (args.len() == 1 && args[0] == "clean") || (args.is_empty() && !io::stdin().is_terminal()) {
         return run_filter();
+    }
+    if args.len() == 1 && args[0] == "filter-process" {
+        return process::run();
     }
     match parse(&args) {
         Err(usage) => {
@@ -116,6 +122,7 @@ fn run(args: Vec<OsString>) -> ExitCode {
             ExitCode::from(2)
         }
         Ok(Action::Filter) => run_filter(),
+        Ok(Action::Process) => process::run(),
         Ok(Action::Run(command)) => {
             prepare_git_env();
             run_command(command).unwrap_or_else(|error| {
@@ -130,8 +137,7 @@ fn say(text: &str) {
     let _ = writeln!(io::stderr(), "dotenv-stripout: {text}");
 }
 
-/// The clean filter, stdin to stdout. Notices go only to a terminal, to keep
-/// them out of IDE git panes.
+/// The clean filter, stdin to stdout.
 fn run_filter() -> ExitCode {
     let failed = |message: &str| {
         say(message);
@@ -152,12 +158,23 @@ fn run_filter() -> ExitCode {
     if out.write_all(&result.output).and_then(|()| out.flush()).is_err() {
         return failed("cannot write standard output");
     }
-    if !result.notices.is_empty() && io::stderr().is_terminal() {
-        for notice in &result.notices {
-            say(&format!("line {}: {}", notice.line, notice.message));
-        }
-    }
+    report_notices(None, &result.notices);
     ExitCode::SUCCESS
+}
+
+/// Notices go only to a terminal, to keep them out of IDE git panes. They
+/// name the file when the process filter cleans several.
+fn report_notices(path: Option<&str>, notices: &[strip::Notice]) {
+    if notices.is_empty() || !io::stderr().is_terminal() {
+        return;
+    }
+    for notice in notices {
+        let place = match path {
+            Some(path) => format!("{path}:{}", notice.line),
+            None => format!("line {}", notice.line),
+        };
+        say(&format!("{place}: {}", notice.message));
+    }
 }
 
 fn prepare_git_env() {

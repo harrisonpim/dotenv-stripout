@@ -162,6 +162,11 @@ const RESTORE: &[(&str, &[u8], &[u8])] = &[
     ("repeated_anchors", b"A=1\njunk\n", b"A=\n"),
     ("mid_line_anchors", b"# c\rjunk=\"\n", b"# c\n"),
     ("unclosed_quotes", b"A=\"x\n", b"A=\nB=\n"),
+    (
+        "conflict_markers",
+        b"A=1\n#\xe2\x80\xa8 x\n",
+        b"<<<<<<< a\nA=\n=======\n#\xe2\x80\xa8\n>>>>>>> b\n",
+    ),
 ];
 
 fn restore_call(saved: &'static [u8], blob: &'static [u8]) -> impl Fn(usize) -> Call {

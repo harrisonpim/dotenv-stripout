@@ -1,13 +1,17 @@
 //! status: is the filter effectively installed?
 
 use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::attributes::{has_block, read_file, realpath};
-use crate::check::{self, Attributes};
+use crate::check::{self, display_path, Attributes};
 use crate::git::{self, At, Outside, Repo};
-use crate::install::{is_executable, needs_quoting, probe, which};
+use crate::install::{
+    is_executable, needs_quoting, probe, probe_checkout, which, PROCESS_ARGUMENT,
+};
+use crate::store::{self, Store};
 use crate::{emit_err, emit_out, warn, Error};
 
 pub struct Diagnosis {
@@ -235,12 +239,35 @@ fn diagnose_in(cwd: &Path, at: At, repo: Option<&Repo>, report: &mut Report) -> 
         report.problems.push(format!("not installed: run `{rerun}`"));
         return Ok(());
     }
-    check_command(cwd, &values, report);
-    if let Some(process) = git::config_get(&format!("{}.process", git::SECTION), at)? {
-        report.warnings.push(format!(
-            "filter.{}.process is set ({process}); git runs it instead of the clean command",
-            git::DRIVER
-        ));
+    let mut processes = git::config_values(&format!("{}.process", git::SECTION), at)?;
+    if global_scope {
+        processes.retain(|v| matches!(v.scope.as_str(), "global" | "system" | "command"));
+    }
+    // git runs the process when there is one; the clean command is then only
+    // for clients that don't speak its protocol.
+    match processes.last() {
+        Some(process) if process.value.trim_end().ends_with(PROCESS_ARGUMENT) => {
+            check_command(cwd, &processes, "filter process", report);
+            report.lines.push(format!(
+                "clean command, for other clients: {}",
+                values[values.len() - 1].value
+            ));
+            report_restore(repo, report)?;
+        }
+        Some(process) => {
+            check_command(cwd, &values, "filter command", report);
+            report.warnings.push(format!(
+                "filter.{}.process is set ({}); git runs it instead of the clean command",
+                git::DRIVER,
+                process.value
+            ));
+        }
+        None => {
+            check_command(cwd, &values, "filter command", report);
+            report.lines.push(format!(
+                "restore: off (git writes the committed template over your .env files; `{rerun}` turns it on)"
+            ));
+        }
     }
     let required = git::config_get(&format!("{}.required", git::SECTION), at)?;
     if git::parse_bool(required.as_deref()) == Some(true) {
@@ -279,7 +306,53 @@ fn diagnose_in(cwd: &Path, at: At, repo: Option<&Repo>, report: &mut Report) -> 
         None => report.lines.push("probe: K=v is committed as K=".into()),
         Some(result) => report.problems.push(format!("probe failed: {result}")),
     }
+    if let Some(result) = probe_checkout(at)? {
+        report.problems.push(format!("probe failed: {result}"));
+    }
     Ok(())
+}
+
+/// Where values are saved, and which files have values not saved yet.
+fn report_restore(repo: Option<&Repo>, report: &mut Report) -> Result<(), Error> {
+    let Some(repo) = repo else {
+        report
+            .lines
+            .push("restore: on (each repository saves values in .git/dotenv-stripout/)".into());
+        return Ok(());
+    };
+    let store = Store::find(&repo.toplevel)?;
+    report.lines.push(format!("restore: on (values saved in {})", store.shown(store.dir())));
+    let unsaved = unsaved_files(repo, &store)?;
+    if !unsaved.is_empty() {
+        let paths: Vec<String> =
+            unsaved.iter().map(|p| format!("\n    {}", display_path(p))).collect();
+        report.warnings.push(format!(
+            "these files have changes that are not saved yet, so a pull or checkout could undo them; run `git add` on them to save them (it stages no values):{}",
+            paths.concat()
+        ));
+    }
+    Ok(())
+}
+
+/// Tracked .env files with values that differ from their saved copy. git
+/// saves a file only when it runs the filter on it, and `git status` doesn't.
+fn unsaved_files(repo: &Repo, store: &Store) -> Result<Vec<Vec<u8>>, Error> {
+    let top = &repo.toplevel;
+    let pathspecs: Vec<String> = check::ENV_PATHSPECS.iter().map(|s| s.to_string()).collect();
+    let paths: Vec<Vec<u8>> = check::list_index(top, &pathspecs)?
+        .into_iter()
+        .filter(|e| e.stage == 0 && check::REGULAR_MODES.contains(&e.mode.as_str()))
+        .map(|e| e.path)
+        .collect();
+    let attributes = git::check_attr(&paths, At::dir(top), &[])?;
+    Ok(paths
+        .into_iter()
+        .filter(|path| attributes.get(path).map(String::as_str) == Some(git::DRIVER))
+        .filter(|path| {
+            let Ok(file) = fs::read(top.join(git::os_path(path))) else { return false };
+            store::values(&file) > 0 && store.load(path).ok().flatten().as_deref() != Some(&file)
+        })
+        .collect())
 }
 
 fn normcase(path: &Path) -> String {
@@ -373,19 +446,20 @@ pub fn temporary_location(path: &Path) -> Option<&'static str> {
     None
 }
 
-fn check_command(cwd: &Path, values: &[git::ConfigValue], report: &mut Report) {
+/// Check the command git runs, named by `label` ("filter command").
+fn check_command(cwd: &Path, values: &[git::ConfigValue], label: &str, report: &mut Report) {
     let Some(effective) = values.last() else {
         return;
     };
     report.lines.push(format!(
-        "filter command: {}  ({} config, {})",
+        "{label}: {}  ({} config, {})",
         effective.value, effective.scope, effective.origin
     ));
     if matches!(effective.scope.as_str(), "local" | "worktree")
         && values.iter().any(|v| v.scope == "global")
     {
         report.warnings.push(format!(
-            "this repository's own filter command overrides your global one: {}",
+            "this repository's own {label} overrides your global one: {}",
             effective.value
         ));
     }
@@ -393,7 +467,7 @@ fn check_command(cwd: &Path, values: &[git::ConfigValue], report: &mut Report) {
     let found = program.as_deref().and_then(|p| resolve_program(p, cwd));
     let (Some(program), Some(found)) = (program.as_deref(), found) else {
         report.problems.push(format!(
-            "the filter command's program cannot be found: {} (recorded on another machine, or uninstalled?)",
+            "the {label}'s program cannot be found: {} (recorded on another machine, or uninstalled?)",
             program.as_deref().unwrap_or(&effective.value)
         ));
         return;
@@ -401,7 +475,7 @@ fn check_command(cwd: &Path, values: &[git::ConfigValue], report: &mut Report) {
     let judged = if Path::new(program).is_absolute() { PathBuf::from(program) } else { found };
     if let Some(reason) = temporary_location(&judged) {
         report.warnings.push(format!(
-            "the filter command is in {reason}; it may disappear. Reinstall from a permanent install (e.g. `uv tool install dotenv-stripout`)."
+            "the {label} is in {reason}; it may disappear. Reinstall from a permanent install (e.g. `uv tool install dotenv-stripout`)."
         ));
     }
 }

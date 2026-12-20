@@ -482,8 +482,10 @@ fn a_temporary_command_is_recorded_and_status_warns() {
     run(&["install"]).ok();
     let recorded = local_config(&sandbox, &repo, "filter.dotenvstripout.clean");
     assert_eq!(recorded, launcher.to_str().unwrap());
+    let process = local_config(&sandbox, &repo, "filter.dotenvstripout.process");
+    assert_eq!(process, format!("{} filter-process", launcher.to_str().unwrap()));
     let status = run(&["status"]).ok();
-    assert_has(&status.err(), "the filter command is in a temporary directory; it may disappear");
+    assert_has(&status.err(), "the filter process is in a temporary directory; it may disappear");
 }
 
 #[test]
@@ -595,17 +597,25 @@ fn uninstall_reports_an_unreadable_other_attributes_file() {
 fn missing_filter_program_makes_git_add_fail() {
     let sandbox = Sandbox::new();
     let launcher = binary_in(sandbox.root.join("vanishing"));
-    let repo = sandbox.init_repo("repo");
-    install(&sandbox, &repo, &["--command", launcher.to_str().unwrap()]).assert_exit(0);
-    fs::remove_file(&launcher).unwrap();
-    write(&repo.join(".env"), DOTENV);
-    let proc = sandbox.git(&repo, &["add", ".env"]).run();
-    proc.assert_exit(128);
-    assert_has(&proc.err(), "clean filter 'dotenvstripout' failed");
-    assert_eq!(sandbox.git(&repo, &["ls-files"]).ok().stdout, b"");
-    let status = sandbox.cli(&repo, &["status"]).run();
-    status.assert_exit(1);
-    assert_has(&status.err(), "cannot be found");
+    for (name, extra, message) in [
+        ("restore", None, "No such file or directory"),
+        ("clean-only", Some("--no-restore"), "clean filter 'dotenvstripout' failed"),
+    ] {
+        let repo = sandbox.init_repo(name);
+        let mut args = vec!["--command", launcher.to_str().unwrap()];
+        args.extend(extra);
+        install(&sandbox, &repo, &args).assert_exit(0);
+        fs::rename(&launcher, sandbox.root.join("gone")).unwrap();
+        write(&repo.join(".env"), DOTENV);
+        let proc = sandbox.git(&repo, &["add", ".env"]).run();
+        proc.assert_exit(128);
+        assert_has(&proc.err(), message);
+        assert_eq!(sandbox.git(&repo, &["ls-files"]).ok().stdout, b"");
+        let status = sandbox.cli(&repo, &["status"]).run();
+        status.assert_exit(1);
+        assert_has(&status.err(), "cannot be found");
+        fs::rename(sandbox.root.join("gone"), &launcher).unwrap();
+    }
 }
 
 // --- half installs ---------------------------------------------------------------
@@ -915,19 +925,32 @@ fn status_exit_codes() {
     assert_has(&proc.err(), "not installed");
     install(&sandbox, &repo, &["--portable"]).assert_exit(0);
     let proc = sandbox.cli(&repo, &["status"]).ok();
+    assert_has(&proc.out(), "filter process: dotenv-stripout filter-process  (local config");
+    assert_has(&proc.out(), "restore: on (values saved in .git");
+    install(&sandbox, &repo, &["--portable", "--no-restore"]).assert_exit(0);
+    sandbox.git(&repo, &["config", "filter.dotenvstripout.process"]).run().assert_exit(1);
+    let proc = sandbox.cli(&repo, &["status"]).ok();
     assert_has(&proc.out(), "filter command: dotenv-stripout  (local config");
+    assert_has(&proc.out(), "restore: off");
 }
 
 #[test]
 fn status_reports_a_local_command_shadowing_the_global_one() {
     let sandbox = Sandbox::new();
-    install(&sandbox, &sandbox.root, &["--global", "--portable"]).assert_exit(0);
+    install(&sandbox, &sandbox.root, &["--global", "--portable", "--no-restore"]).assert_exit(0);
     let repo = sandbox.init_repo("repo");
     sandbox.git(&repo, &["config", "filter.dotenvstripout.clean", "cat"]).ok();
     let proc = sandbox.cli(&repo, &["status"]).run();
     proc.assert_exit(1);
     assert_has(&proc.err(), "overrides your global one");
     assert_has(&proc.err(), "probe failed");
+
+    // With restore on, git runs the global process and ignores the clean command.
+    install(&sandbox, &sandbox.root, &["--global", "--portable"]).assert_exit(0);
+    let proc = sandbox.cli(&repo, &["status"]).run();
+    proc.assert_exit(0);
+    assert_has(&proc.out(), "filter process: dotenv-stripout filter-process  (global config");
+    assert_has(&proc.out(), "clean command, for other clients: cat");
 }
 
 // --- check -----------------------------------------------------------------------

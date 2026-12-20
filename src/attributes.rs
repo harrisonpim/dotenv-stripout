@@ -163,7 +163,7 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     fs::create_dir_all(&folder)?;
     let existing = fs::metadata(&target).ok().map(|m| m.permissions());
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let (temp, mut file) = create_temp(&folder, &name)?;
+    let (temp, mut file) = create_temp(&folder, &name, false)?;
     let written = (|| {
         file.write_all(data)?;
         sync(&file)?;
@@ -184,6 +184,28 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Replace a file that holds secrets: owner-only on Unix, in folders created
+/// owner-only, through a temp file and a rename. Not synced, to keep the
+/// filter fast: the working file still holds what is written.
+pub fn private_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let folder = path.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&folder)?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let (temp, mut file) = create_temp(&folder, &name, true)?;
+    let written = file.write_all(data).and_then(|()| {
+        drop(file);
+        fs::rename(&temp, path)
+    });
+    if written.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    written
+}
+
 fn sync(file: &fs::File) -> std::io::Result<()> {
     match file.sync_all() {
         // Some network and FUSE filesystems cannot sync; the data is written.
@@ -197,11 +219,20 @@ fn is_unsupported(error: &std::io::Error) -> bool {
     cfg!(unix) && matches!(error.raw_os_error(), Some(45 | 95 | 22))
 }
 
-fn create_temp(folder: &Path, name: &str) -> std::io::Result<(PathBuf, fs::File)> {
+/// A new temp file in `folder`; owner-only on Unix if `private`.
+fn create_temp(folder: &Path, name: &str, private: bool) -> std::io::Result<(PathBuf, fs::File)> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
     let mut attempt = 0;
     loop {
         let temp = folder.join(format!(".{name}.{}.tmp", git::unique_suffix(attempt)));
-        match fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
+        match options.open(&temp) {
             Ok(file) => return Ok((temp, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 100 => {
                 attempt += 1;
@@ -281,6 +312,22 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
         assert_eq!(names, ["attributes"]); // no temp file left
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_write_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new();
+        let path = tmp.join("store").join("previous").join(".env");
+        private_write(&path, b"A=1\n").unwrap();
+        private_write(&path, b"A=2\n").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"A=2\n");
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
+        assert_eq!(mode(&tmp.join("store")), 0o700);
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
     }
 
     #[test]
