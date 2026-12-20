@@ -99,7 +99,7 @@ jobs:
         run: '"$HOME/.cargo/bin/cargo" test --locked'
 
   fuzz:
-    name: fuzz (60s)
+    name: fuzz (60s each)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -114,6 +114,8 @@ jobs:
           cargo install cargo-fuzz --locked
       - name: Fuzz the stripper
         run: cargo +nightly fuzz run strip -- -max_total_time=60
+      - name: Fuzz the restore
+        run: cargo +nightly fuzz run restore -- -max_total_time=60
 
   package:
     name: build and smoke-test the wheel

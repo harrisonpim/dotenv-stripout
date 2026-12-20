@@ -1,6 +1,7 @@
 //! Property tests for the stripper's invariants: strip() never panics; it is
 //! idempotent; its output is a subsequence of its input; keys survive; and no
-//! value byte survives.
+//! value byte survives. And for restore(): it gives back the same version
+//! exactly, always strips back to the blob, and values follow their keys.
 //!
 //! Each property runs 256 cases. Set `PROPTEST_CASES` for more: 5000 is a
 //! thorough run.
@@ -13,6 +14,7 @@
 
 use std::iter::once;
 
+use dotenv_stripout::restore::restore;
 use dotenv_stripout::strip::strip;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -518,6 +520,41 @@ fn keep_document() -> impl Strategy<Value = (Bytes, Vec<Bytes>)> {
         })
 }
 
+/// A saved file of unique `KEY=value` lines; a template edited from it, with
+/// keys reordered, removed and added; the template with the saved values put
+/// back; and how many saved values have nowhere to go.
+fn edited_template() -> impl Strategy<Value = (Bytes, Bytes, Bytes, usize)> {
+    (1..=8usize)
+        .prop_flat_map(|count| {
+            let pairs: Vec<_> = (0..count)
+                .map(|i| (plain_key().prop_map(move |key| numbered(&key, i)), plain_value()))
+                .collect();
+            let order = Just((0..count).collect::<Vec<_>>()).prop_shuffle();
+            (pairs, order, vec(any::<bool>(), count), 0..3usize, pick(&[b"\n", b"\r\n"]))
+        })
+        .prop_map(|(pairs, order, keep, added, newline)| {
+            let line = |key: &[u8], value: &[u8]| cat(&[key, b"=", value, &newline]);
+            let saved: Bytes = pairs.iter().flat_map(|(key, value)| line(key, value)).collect();
+            let (mut template, mut expected, mut skipped) = (Vec::new(), Vec::new(), 0);
+            for (n, &i) in order.iter().enumerate() {
+                let (key, value) = &pairs[i];
+                if keep[i] {
+                    template.extend(line(key, b""));
+                    expected.extend(line(key, value));
+                } else if !value.is_empty() {
+                    skipped += 1;
+                }
+                if n < added {
+                    // Lowercase, so never one of the saved keys.
+                    let new = format!("new_{n}");
+                    template.extend(line(new.as_bytes(), b""));
+                    expected.extend(line(new.as_bytes(), b""));
+                }
+            }
+            (saved, template, expected, skipped)
+        })
+}
+
 // --- properties ------------------------------------------------------------------
 
 fn assert_contract(data: &[u8]) {
@@ -637,5 +674,39 @@ proptest! {
         prop_assert!(doc.safe);
         let output = strip(&doc.data).output;
         prop_assert!(leaked_payload(&output).is_empty(), "{}", output.escape_ascii());
+    }
+
+    /// Checkout of the version that was staged gives the file back byte for byte.
+    #[test]
+    fn restore_gives_back_the_same_version(data in any_input()) {
+        let restored = restore(&strip(&data).output, &data);
+        prop_assert_eq!(restored.skipped, 0);
+        prop_assert_eq!(restored.output, data);
+    }
+
+    /// Whatever the blob, git sees no change after a restore, so nothing
+    /// restored can reach a commit or show as modified.
+    #[test]
+    fn restore_always_strips_back_to_the_blob(saved in any_input(), other in any_input()) {
+        for source in [other.clone(), cat(&[&other, &saved]), cat(&[&saved, &other])] {
+            let blob = strip(&source).output;
+            let restored = restore(&blob, &saved);
+            prop_assert_eq!(strip(&restored.output).output, blob);
+        }
+    }
+
+    /// A blob committed without the filter is written as it is.
+    #[test]
+    fn restore_never_fills_an_unstripped_blob(saved in any_input(), blob in any_input()) {
+        prop_assume!(strip(&blob).output != blob);
+        prop_assert_eq!(restore(&blob, &saved).output, blob);
+    }
+
+    /// Reordered, removed and added keys: each value goes back to its own key.
+    #[test]
+    fn values_follow_their_keys((saved, template, expected, skipped) in edited_template()) {
+        let restored = restore(&template, &saved);
+        prop_assert_eq!(restored.output.escape_ascii().to_string(), expected.escape_ascii().to_string());
+        prop_assert_eq!(restored.skipped, skipped);
     }
 }

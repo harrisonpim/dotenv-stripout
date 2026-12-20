@@ -9,6 +9,8 @@
 //! assert_eq!(result.findings[0].key.as_deref(), Some("API_KEY"));
 //! ```
 
+use std::ops::Range;
+
 /// Something `strip` removed, on a 1-based line. `key` names the assignment
 /// whose value it was, if any.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,7 +130,7 @@ const WORD: u8 = b'A';
 /// Strip the values from a .env file. Never fails: lines it does not
 /// recognise are removed, and reported as findings.
 pub fn strip(data: &[u8]) -> StripResult {
-    Stripper::new(data).run()
+    Stripper::new(data, false).run().result
 }
 
 // --- byte searches -----------------------------------------------------------------
@@ -797,10 +799,42 @@ struct Context {
     keep: usize,
 }
 
-/// The input minus the ranges passed to `cut`, which come in order.
+/// One removed span: the input bytes `removed`, which stood at output offset `at`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Cut {
+    pub at: usize,
+    pub removed: Range<usize>,
+}
+
+/// An assignment whose prefix was kept. `at` is the output offset right after
+/// its separator; `cut` indexes the cut that removed its value, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Slot {
+    pub key: String,
+    pub commented: bool,
+    pub at: usize,
+    pub cut: Option<usize>,
+}
+
+/// `strip`'s result, plus where each removed span came from.
+pub(crate) struct Traced {
+    pub result: StripResult,
+    pub cuts: Vec<Cut>,
+    pub slots: Vec<Slot>,
+}
+
+/// Strip, and record every cut and every kept assignment.
+pub(crate) fn trace(data: &[u8]) -> Traced {
+    Stripper::new(data, true).run()
+}
+
+/// The input minus the ranges passed to `cut`, which come in order. When
+/// tracing, it records each cut.
 struct Output {
     bytes: Vec<u8>,
     kept_from: usize,
+    tracing: bool,
+    cuts: Vec<Cut>,
 }
 
 impl Output {
@@ -808,7 +842,17 @@ impl Output {
         if start > self.kept_from {
             self.bytes.extend_from_slice(slice(data, self.kept_from, start));
         }
-        self.kept_from = stop;
+        // `stop` may be one past the end, after a last line with no LF.
+        let (from, stop) = (start.max(self.kept_from), stop.min(data.len()));
+        if self.tracing && stop > from {
+            self.cuts.push(Cut { at: self.bytes.len(), removed: from..stop });
+        }
+        self.kept_from = self.kept_from.max(stop);
+    }
+
+    /// The output offset that input position `pos` will have, if kept.
+    fn offset_of(&self, pos: usize) -> usize {
+        self.bytes.len() + pos.saturating_sub(self.kept_from)
     }
 
     fn finish(mut self, data: &[u8]) -> Vec<u8> {
@@ -882,6 +926,7 @@ struct Stripper<'a> {
     lines: Lines,
     findings: Vec<Finding>,
     notices: Vec<Notice>,
+    slots: Vec<Slot>,
     /// Where a region that runs to EOF stops: before a final LF, as any value does.
     last: usize,
     /// The input has a segment break (a lone CR, U+2028 or U+2029).
@@ -900,15 +945,16 @@ struct Stripper<'a> {
 }
 
 impl<'a> Stripper<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    fn new(data: &'a [u8], tracing: bool) -> Self {
         let n = data.len();
         Stripper {
             data,
             n,
-            out: Output { bytes: Vec::with_capacity(n), kept_from: 0 },
+            out: Output { bytes: Vec::with_capacity(n), kept_from: 0, tracing, cuts: Vec::new() },
             lines: Lines { counted: 0, line: 1 },
             findings: Vec::new(),
             notices: Vec::new(),
+            slots: Vec::new(),
             last: if data.ends_with(b"\n") { n - 1 } else { n },
             segmented: (0..n).any(|i| lone_break(data, i) > 0),
             bom: data.starts_with(BOM),
@@ -1144,6 +1190,10 @@ impl<'a> Stripper<'a> {
     /// Keep the line through its separator and drop the value.
     fn assignment(&mut self, seg: &Segment, sep_end: usize, key: &str, cx: Context) -> usize {
         let (data, pos, lf) = (self.data, seg.pos, seg.lf);
+        if self.out.tracing {
+            let at = self.out.offset_of(sep_end);
+            self.slots.push(Slot { key: key.to_string(), commented: cx.commented, at, cut: None });
+        }
         let line = upto(data, lf);
         let (openers, invisible) = self.value_quotes(seg, sep_end, &cx);
         // A `-----BEGIN ` in the key is not looked for: the key would stay but
@@ -1180,7 +1230,13 @@ impl<'a> Stripper<'a> {
             self.notice(line, code, Some(key));
         }
         if term_start > sep_end {
+            let before = self.out.cuts.len();
             self.cut(sep_end, term_start);
+            if self.out.tracing && self.out.cuts.len() > before {
+                if let Some(slot) = self.slots.last_mut() {
+                    slot.cut = Some(before);
+                }
+            }
             let kind = value_kind(slice(data, sep_end, term_start), cx.commented);
             self.findings.push(Finding { line, kind, key: Some(key.to_string()) });
         }
@@ -1250,7 +1306,7 @@ impl<'a> Stripper<'a> {
         term_end
     }
 
-    fn run(mut self) -> StripResult {
+    fn run(mut self) -> Traced {
         let (data, n) = (self.data, self.n);
         let mut pos = if self.bom { 3 } else { 0 };
         if !self.bom && (data.starts_with(b"\xff\xfe") || data.starts_with(b"\xfe\xff")) {
@@ -1274,11 +1330,13 @@ impl<'a> Stripper<'a> {
         if self.keep_pending > 0 {
             self.notice(self.keep_pending, Code::KeepUnused, None);
         }
-        StripResult {
+        let cuts = std::mem::take(&mut self.out.cuts);
+        let result = StripResult {
             output: self.out.finish(data),
             findings: self.findings,
             notices: self.notices,
-        }
+        };
+        Traced { result, cuts, slots: self.slots }
     }
 
     /// The segment at `pos`, on the physical line that starts at `line_start`
