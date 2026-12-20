@@ -598,7 +598,8 @@ fn missing_filter_program_makes_git_add_fail() {
     let sandbox = Sandbox::new();
     let launcher = binary_in(sandbox.root.join("vanishing"));
     for (name, extra, message) in [
-        ("restore", None, "No such file or directory"),
+        // sh says why it can't run it, in words that differ by platform.
+        ("restore", None, "dotenv-stripout filter-process: "),
         ("clean-only", Some("--no-restore"), "clean filter 'dotenvstripout' failed"),
     ] {
         let repo = sandbox.init_repo(name);
