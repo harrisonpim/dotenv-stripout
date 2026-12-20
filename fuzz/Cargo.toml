@@ -21,3 +21,10 @@ path = "fuzz_targets/strip.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "restore"
+path = "fuzz_targets/restore.rs"
+test = false
+doc = false
+bench = false
