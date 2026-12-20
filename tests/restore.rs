@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 
 use common::{assert_has, assert_lacks, read, write, Output, Sandbox};
 
-/// A bare remote and two clones of it, both with the filter installed.
+/// A bare remote and two clones of it, both with the filter installed:
+/// Alice's install writes .gitattributes, which she commits, and Bob's only
+/// defines the driver.
 struct Team {
     sandbox: Sandbox,
     alice: PathBuf,
@@ -22,7 +24,7 @@ impl Team {
         let alice = sandbox.init_repo("alice");
         sandbox.cli(&alice, &["install"]).ok();
         write(&alice.join(".env"), "API_KEY=alice-secret\n");
-        sandbox.commit(&alice, &[".env"]);
+        sandbox.commit(&alice, &[".gitattributes", ".env"]);
         let remote = sandbox.root.join("remote.git");
         sandbox.git(&sandbox.root, &["clone", "-q", "--bare"]).arg(&alice).arg(&remote).ok();
         sandbox.git(&alice, &["remote", "add", "origin"]).arg(&remote).ok();
@@ -30,8 +32,11 @@ impl Team {
         sandbox.git(&alice, &["branch", "-q", "-u", "origin/main"]).ok();
         let bob = sandbox.root.join("bob");
         sandbox.git(&sandbox.root, &["clone", "-q"]).arg(&remote).arg(&bob).ok();
-        sandbox.cli(&bob, &["install"]).ok();
-        Team { sandbox, alice, bob }
+        let installed = sandbox.cli(&bob, &["install"]).ok();
+        assert_lacks(&installed.out(), "attributes:");
+        let team = Team { sandbox, alice, bob };
+        team.assert_clean(&team.bob);
+        team
     }
 
     fn git(&self, repo: &Path, args: &[&str]) -> Output {
@@ -259,11 +264,10 @@ fn a_driver_without_the_process_writes_the_template() {
     std::fs::remove_file(alice.join(".env")).unwrap();
     team.ok(alice, &["checkout", ".env"]);
     assert_eq!(env(alice), "API_KEY=\n");
-    let status = team.sandbox.cli(alice, &["status"]).ok();
-    assert_has(&status.out(), "restore: off");
 
     // Installing again turns it on, and picks up the saved copy.
-    team.sandbox.cli(alice, &["install"]).ok();
+    let installed = team.sandbox.cli(alice, &["install"]).ok();
+    assert_has(&installed.out(), "installed dotenv-stripout");
     std::fs::remove_file(alice.join(".env")).unwrap();
     team.ok(alice, &["checkout", ".env"]);
     assert_eq!(env(alice), "API_KEY=alice-secret\n");

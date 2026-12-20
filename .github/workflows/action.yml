@@ -73,13 +73,13 @@ jobs:
         with:
           binary: target/release/dotenv-stripout
           working-directory: ${{ runner.temp }}/fixture
-          args: check --format github --range ${{ steps.fixture.outputs.clean }}..${{ steps.fixture.outputs.tip }}
+          args: check --range ${{ steps.fixture.outputs.clean }}..${{ steps.fixture.outputs.tip }}
       - name: A clean range passes
         uses: ./
         with:
           binary: target/release/dotenv-stripout
           working-directory: ${{ runner.temp }}/fixture
-          args: check --format github --range ${{ steps.fixture.outputs.base }}..${{ steps.fixture.outputs.clean }}
+          args: check --range ${{ steps.fixture.outputs.base }}..${{ steps.fixture.outputs.clean }}
       - name: Check that the range with a value failed
         env:
           OUTCOME: ${{ steps.leaky.outcome }}
@@ -114,7 +114,8 @@ jobs:
           EVENT_NAME=push BEFORE=$zeros SHA=$TIP expect 0 fixture "--rev $TIP"
           EVENT_NAME=push BEFORE=1234567890123456789012345678901234567890 SHA=$TIP expect 0 fixture "--rev $TIP"
           EVENT_NAME=workflow_dispatch expect 0 fixture "--rev HEAD"
-          ARGS="check --rev $LEAKY" expect 1 fixture ".env:1: KEY has a value"
+          ARGS="check --rev $LEAKY" expect 1 fixture "::error file=.env,line=1::KEY has a value"
+          ARGS="check --rev $LEAKY --format text" expect 1 fixture ".env:1: KEY has a value"
           # A shallow clone is unshallowed to reach the range's base.
           git clone -q --depth 1 --no-local fixture shallow
           EVENT_NAME=pull_request BASE=$CLEAN HEAD=$TIP expect 1 shallow "$annotation"

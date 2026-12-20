@@ -88,6 +88,8 @@ impl Sandbox {
         }
         command
             .env_remove("CI")
+            .env_remove("GITHUB_ACTIONS")
+            .env_remove("npm_lifecycle_event")
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("XDG_CONFIG_HOME", &self.xdg)

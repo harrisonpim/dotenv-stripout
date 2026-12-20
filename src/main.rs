@@ -23,7 +23,7 @@ mod check;
 mod git;
 mod install;
 mod process;
-mod status;
+mod setup;
 mod store;
 
 /// Why a command failed.
@@ -118,7 +118,7 @@ fn run(args: Vec<OsString>) -> ExitCode {
         }
         Ok(Action::Overview) => {
             emit_out(&format!("{USAGE}\n{HELP}"));
-            emit_out(&format!("\n{}", status_summary()));
+            emit_out(&format!("\n{}", setup_summary()));
             ExitCode::from(2)
         }
         Ok(Action::Filter) => run_filter(),
@@ -205,7 +205,6 @@ fn run_command(command: Command) -> Result<ExitCode, Error> {
         }
         Command::Install(options) => install::install(&options).map(|()| ExitCode::SUCCESS),
         Command::Uninstall(scope) => install::uninstall(scope).map(|()| ExitCode::SUCCESS),
-        Command::Status { global } => status::status(global),
     }
 }
 
@@ -247,21 +246,20 @@ fn strip_command(path: Option<OsString>) -> Result<ExitCode, Error> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn status_summary() -> String {
-    let diagnosis = match git::find_repo(None) {
-        Ok(None) => {
-            return "Status: not inside a git repository (see `dotenv-stripout status --global`)."
-                .into()
-        }
-        Ok(Some(_)) => status::diagnose(false),
-        Err(error) => Err(error),
-    };
-    match diagnosis {
-        Err(error) => format!("Status: unavailable ({error})."),
-        Ok(d) if d.protected => "Status: this repository is protected.".into(),
-        Ok(d) => format!(
-            "Status: this repository is NOT protected: {}\nRun `dotenv-stripout status` for details.",
-            d.problems.first().map(String::as_str).unwrap_or_default()
-        ),
+/// Whether this repository is set up, for the overview.
+fn setup_summary() -> String {
+    let problems = git::find_repo(None).and_then(|repo| {
+        let Some(repo) = repo else { return Ok(None) };
+        setup::problems_here(&repo.toplevel).map(Some)
+    });
+    match problems {
+        Ok(None) => "Not inside a git repository.".into(),
+        Ok(Some(problems)) => match problems.first() {
+            None => "This repository is set up.".into(),
+            Some(first) => {
+                format!("This repository isn't set up ({first}): run `dotenv-stripout install`.")
+            }
+        },
+        Err(error) => format!("Whether this repository is set up is unknown ({error})."),
     }
 }

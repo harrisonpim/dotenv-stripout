@@ -44,5 +44,6 @@ case "${EVENT_NAME:-}" in
     ;;
   *) set -- --rev HEAD ;;
 esac
-echo "dotenv-stripout check --format github $*"
-exec dotenv-stripout check --format github "$@"
+# On GitHub Actions, check reports with annotations.
+echo "dotenv-stripout check $*"
+exec dotenv-stripout check "$@"

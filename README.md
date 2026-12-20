@@ -38,31 +38,19 @@ Or download a binary for Linux, macOS or Windows (x86-64 or arm64) from the [rel
 Then, in a repo:
 
 ```sh
-dotenv-stripout install    # set up the filter for this repo (--global for every repo)
+dotenv-stripout install    # set up the filter for this repo; commit .gitattributes
 git add .env
 git show :.env             # what will be committed: keys, no values
 ```
 
-`install` sets the filter up with `required = true`, so if it ever can't run, git refuses to stage the file rather than committing it raw. Your working copy is never modified.
+`install` sets the filter up with `required = true`, so if it ever can't run, git refuses to stage the file rather than committing it raw. Your working copy is never modified. If anything seems wrong, run `install` again: it checks the setup and repairs it.
 
 ## Teams
 
 A filter only runs on machines where it is installed. For a team:
 
-1. Run `dotenv-stripout install --shared` and commit `.gitattributes`. Each teammate then runs `dotenv-stripout install` once.
-2. Add a pre-commit hook that fails if a staged `.env` file still holds values:
-
-   ```yaml
-   # .pre-commit-config.yaml
-   repos:
-     - repo: https://github.com/harrisonpim/dotenv-stripout-pre-commit
-       rev: 0.11.0
-       hooks:
-         - id: dotenv-stripout
-   ```
-
-   With husky, lefthook or a plain git hook, run `dotenv-stripout check --staged`. In a package.json `prepare` script, `dotenv-stripout install --if-repo` does nothing outside a git repo.
-3. Check in CI. On GitHub, the action checks every commit a push or pull request brings in, and annotates the findings on the pull request:
+1. Everyone installs dotenv-stripout and runs `dotenv-stripout install` once. In an npm project, a `prepare` script does it: `"prepare": "dotenv-stripout install"`.
+2. Check in CI. On GitHub, the action checks every commit a push or pull request brings in, and annotates the findings on the pull request:
 
    ```yaml
    # .github/workflows/dotenv-stripout.yml
@@ -84,6 +72,8 @@ A filter only runs on machines where it is installed. For a team:
 
 `check` prints one line per problem, such as `.env:2: DATABASE_URL has a value`, and never prints the value.
 
+Some git clients skip filters (see Caveats). To catch those commits before they're made, add `dotenv-stripout check --staged` as a pre-commit hook, or use the [pre-commit hook](https://github.com/harrisonpim/dotenv-stripout-pre-commit). A hook only checks: each person still installs dotenv-stripout and runs `install`.
+
 ## What gets stripped
 
 - Values of assignments (`KEY=value`, `export KEY=value`, `KEY: value`), including quoted values that span lines, `\` continuations and inline comments.
@@ -95,7 +85,7 @@ Blank lines, prose comments, indentation and line endings are kept. Where parser
 
 To commit one value on purpose, put `# dotenv-stripout: keep` on the line directly above it.
 
-The filter applies to `*.env` and `*.env.*`, but not to templates (`.env.example`, `.env.sample`, `.env.template`, `.env.dist`, `.env.defaults` and similar), encrypted files (`.env.vault`, `*.enc.env`, `*.sops.env`) or source files such as `config.env.ts`. To exempt another file, add a line such as `.env.test -filter` below the dotenv-stripout block in the file `install` wrote it to: `.git/info/attributes`, or `.gitattributes` with `--shared`.
+The filter applies to `*.env` and `*.env.*`, but not to templates (`.env.example`, `.env.sample`, `.env.template`, `.env.dist`, `.env.defaults` and similar), encrypted files (`.env.vault`, `*.enc.env`, `*.sops.env`) or source files such as `config.env.ts`. To exempt another file, add a line such as `.env.test -filter` below the dotenv-stripout block in `.gitattributes`.
 
 ## Caveats
 
@@ -108,10 +98,9 @@ The filter applies to `*.env` and `*.env.*`, but not to templates (`.env.example
 
 | Command | What it does |
 |---|---|
-| `install [--global \| --shared]` | Set up the filter for this repo, for every repo, or for the team via `.gitattributes`. Also takes `--portable`, `--command CMD`, `--if-repo` and `--dry-run`. |
-| `uninstall [--global \| --shared]` | Remove it. |
-| `status [--global]` | Exit 0 if the repo is protected. |
-| `check [--staged \| --rev REV \| --range A..B]` | Fail if a staged `.env` file, one in a commit, or one that any commit in a range added holds values. Also takes `--format github`. |
+| `install [--local \| --global]` | Set up the filter for this repo via `.gitattributes`, for you only, or for every repo. Run it again to check and repair. |
+| `uninstall [--local \| --global]` | Remove it. |
+| `check [--staged \| --rev REV \| --range A..B]` | Fail if a staged `.env` file, one in a commit, or one that any commit in a range added holds values. |
 | `strip [FILE]` | Print the stripped file, for example `dotenv-stripout strip .env > .env.example`. |
 
 If git says `clean filter 'dotenvstripout' failed`, the filter couldn't run (usually because the tool was reinstalled or moved), so nothing was staged. Run `dotenv-stripout install` again.

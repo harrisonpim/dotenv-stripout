@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{assert_has, mkdir, read, write, Sandbox};
+use common::{assert_has, assert_lacks, mkdir, read, write, Sandbox};
 
 const SECRET: &str = "hunter2-very-secret";
 const MAX_INPUT: usize = 64 * 1024 * 1024;
@@ -34,11 +34,11 @@ fn usage_errors_exit_2() {
         &["clean", "extra"],
         &["--stdin"],
         &["strip", "a", "b"],
-        &["status", "--shared"],
-        &["status", "extra"],
+        &["status"],
         &["uninstall", "--glo"],
         &["strip", "-1"],
-        &["install", "--", "--dry-run"],
+        &["install", "--dry-run"],
+        &["install", "--", "--local"],
         &["check", "--staged=x"],
     ];
     for args in cases {
@@ -52,9 +52,13 @@ fn usage_errors_exit_2() {
 fn help_exits_0() {
     let sandbox = Sandbox::new();
     let proc = sandbox.cli(&sandbox.root, &["--help"]).ok();
-    for command in ["clean", "strip", "check", "install", "uninstall", "status"] {
-        assert_has(&proc.out(), command);
+    for command in ["strip", "check", "install", "uninstall"] {
+        assert_has(&proc.out(), &format!("    {command} "));
     }
+    assert_lacks(&proc.out(), "status");
+    assert_lacks(&proc.out(), "--shared");
+    let proc = sandbox.cli(&sandbox.root, &["status"]).run();
+    assert_has(&proc.err(), "run `dotenv-stripout install` to check and repair the setup");
 }
 
 // --- the filter ----------------------------------------------------------------
@@ -149,7 +153,7 @@ fn strip_refuses_large_input() {
 fn git_errors_exit_3() {
     let sandbox = Sandbox::new();
     let outside = mkdir(sandbox.root.join("outside"));
-    let cases: &[&[&str]] = &[&["status"], &["uninstall"], &["check"], &["install", "--portable"]];
+    let cases: &[&[&str]] = &[&["uninstall"], &["check"], &["install", "--portable"]];
     for args in cases {
         let proc = sandbox.cli(&outside, args).run();
         assert_eq!(proc.code, 3, "{args:?}: {}", proc.err());
@@ -161,7 +165,7 @@ fn git_errors_exit_3() {
 fn git_missing_exits_3() {
     let sandbox = Sandbox::new();
     let empty = mkdir(sandbox.root.join("no-git"));
-    let proc = sandbox.cli(&sandbox.root, &["status"]).env("PATH", &empty).run();
+    let proc = sandbox.cli(&sandbox.root, &["check"]).env("PATH", &empty).run();
     proc.assert_exit(3);
     assert_has(&proc.err(), "git is not installed");
 }

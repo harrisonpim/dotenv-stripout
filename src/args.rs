@@ -14,27 +14,23 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const USAGE: &str = "usage: dotenv-stripout [-h] [-V] COMMAND ...";
 pub const HELP: &str = "
 A git filter that strips values from .env files when they are staged, so the
-committed file is a template. Run `dotenv-stripout install` in a repository to
-set it up.
+committed file is a template, and puts your own values back when git checks
+them out. Run `dotenv-stripout install` in a repository to set it up, and
+again if anything seems wrong.
 
 positional arguments:
   COMMAND
-    clean        filter stdin to stdout (what git runs)
-    filter-process
-                 clean and restore over git's filter protocol (what git runs)
-    strip        print FILE without its values (never edits it)
+    install      set up the filter for this repository (via .gitattributes)
+    uninstall    remove it
     check        fail if staged (or committed) .env files hold values
-    install      set up the filter (default: this repository)
-    uninstall    remove the filter (default: this repository)
-    status       exit 0 if and only if .env files are protected
+    strip        print FILE without its values (never edits it)
 
 options:
   -h, --help     show this help message and exit
   -V, --version  show program's version number and exit
 
-With no command and input on a pipe, filters stdin to stdout (what git runs).
-Exit codes: 0 ok, 1 findings / not protected / refused, 2 usage error, 3
-environment error.";
+git runs `clean` and `filter-process` itself.
+Exit codes: 0 ok, 1 findings / refused, 2 usage error, 3 environment error.";
 
 /// An option a command accepts. Options sharing a nonzero `group` are
 /// mutually exclusive. A value must be one of `choices`, unless it is empty.
@@ -61,10 +57,8 @@ struct Subcommand {
     positionals: usize,
 }
 
-const SCOPE_HELP: &str = "  --local        this repository only (.git/info/attributes; the default)
-  --global       all your repositories (global git config and attributes)
-  --shared       commit the attributes in .gitattributes for your team (driver
-                 stays local)";
+const SCOPE_HELP: &str = "  --local        this repository, for you only (.git/info/attributes)
+  --global       all your repositories (global git config and attributes)";
 
 const COMMANDS: &[Subcommand] = &[
     Subcommand {
@@ -97,20 +91,17 @@ positional arguments:
     },
     Subcommand {
         name: "check",
-        usage: "usage: dotenv-stripout check [-h] [--staged | --rev REV | --range A..B]
-                             [--require-filter] [--format FORMAT]",
+        usage: "usage: dotenv-stripout check [-h] [--staged | --rev REV | --range A..B]",
         help: "Fail (exit 1) if a .env file in the index, in the tree of REV, or in any
 commit in a range still holds values. Reads only what git stores, never the
-working tree. Prints keys and line numbers, never values.
+working tree. Prints keys and line numbers, never values; on GitHub Actions,
+as annotations. Checking the index also says if the filter isn't set up.
 
 options:
   --staged          check the index (default)
   --rev REV         check the tree of a commit
   --range A..B      check every .env file that the commits in A..B added or
-                    changed (as `git log A..B` lists them)
-  --require-filter  also fail if the filter is not installed for this
-                    repository
-  --format FORMAT   text (default), or github: GitHub Actions annotations",
+                    changed (as `git log A..B` lists them)",
         options: &[
             flag("--staged", 1),
             takes_value("--rev", 1),
@@ -122,26 +113,27 @@ options:
     },
     Subcommand {
         name: "install",
-        usage: "usage: dotenv-stripout install [-h] [--local | --global | --shared]
-                               [--portable | --command CMD] [--if-repo]
-                               [--dry-run]",
-        help: "Define the filter driver in git config and add the managed attribute block.
-Idempotent; rolls back if git does not strip a probe. With no scope flag, in a
-repository whose committed .gitattributes already has the current block, it
-only defines the driver.
+        usage: "usage: dotenv-stripout install [-h] [--local | --global]
+                               [--portable | --command CMD]",
+        help: "Define the filter driver in git config and add the managed attribute block
+to .gitattributes: commit it, and each teammate's `install` then only defines
+the driver. Idempotent: run it again to check and repair the setup. Rolls back
+if git does not strip a probe.
 
-The driver saves your .env files in .git/dotenv-stripout/ when they are
-staged, and puts your values back when git checks them out (a pull, switch,
-stash or reset), since the committed files have none.
+The driver saves your .env files in .git/dotenv-stripout/ when git reads them,
+and puts your values back when git checks them out (a pull, switch, stash or
+reset), since the committed files have none.
+
+Run from an npm install script (prepare, postinstall), it never changes
+tracked files and does nothing outside a repository.
 
 options:
 SCOPE
   --portable     record the bare name `dotenv-stripout` (found on PATH when git
                  runs)
-  --command CMD  record CMD verbatim
-  --if-repo      exit 0 when not in a git work tree or git is missing; with
-                 --shared, verify .gitattributes instead of rewriting it
-  --dry-run      show what would change; change nothing",
+  --command CMD  record CMD verbatim",
+        // --shared (now the default) and --if-repo (now automatic under npm)
+        // still parse, for scripts written before 0.12.
         options: &[
             flag("--local", 1),
             flag("--global", 1),
@@ -149,39 +141,31 @@ SCOPE
             flag("--portable", 2),
             takes_value("--command", 2),
             flag("--if-repo", 0),
-            flag("--dry-run", 0),
         ],
         positionals: 0,
     },
     Subcommand {
         name: "uninstall",
-        usage: "usage: dotenv-stripout uninstall [-h] [--local | --global | --shared]",
-        help: "Remove the managed attribute block, then the filter driver.
+        usage: "usage: dotenv-stripout uninstall [-h] [--local | --global]",
+        help: "Remove the managed attribute block (from .gitattributes unless you installed
+with --local or --global), then the filter driver.
 
 options:
 SCOPE",
         options: &[flag("--local", 1), flag("--global", 1), flag("--shared", 1)],
         positionals: 0,
     },
-    Subcommand {
-        name: "status",
-        usage: "usage: dotenv-stripout status [-h] [--global]",
-        help: "Check that the filter is effectively installed: a runnable command,
-required=true, attributes that select it, and a probe that git strips. Exit 0
-if protected, else 1. Never changes anything.
-
-options:
-  --global    check your global setup, outside any repository",
-        options: &[flag("--global", 0)],
-        positionals: 0,
-    },
 ];
+
+/// Commands git runs, left out of the help and the list of choices.
+const PLUMBING: &[&str] = &["clean", "filter-process"];
 
 /// What a command line asks for.
 pub enum Action {
     Filter,
     Process,
-    /// No command, at a terminal: show the help and this repository's status.
+    /// No command, at a terminal: show the help and whether this repository
+    /// is set up.
     Overview,
     /// Help or the version, to print before exiting 0.
     Print(String),
@@ -190,10 +174,14 @@ pub enum Action {
 
 pub enum Command {
     Strip(Option<OsString>),
-    Check { target: Target, format: Format, require_filter: bool },
+    /// `format` None: annotations on GitHub Actions, else text.
+    Check {
+        target: Target,
+        format: Option<Format>,
+        require_filter: bool,
+    },
     Install(InstallOptions),
     Uninstall(Option<Scope>),
-    Status { global: bool },
 }
 
 /// A usage error: the usage line, then `PROG: error: MESSAGE`; exit 2.
@@ -253,10 +241,10 @@ impl Parsed {
             "strip" => Command::Strip(self.positionals.first().cloned()),
             "check" => Command::Check {
                 target: self.target(),
-                format: match self.value("--format").as_deref() {
-                    Some("github") => Format::Github,
+                format: self.value("--format").map(|format| match format.as_str() {
+                    "github" => Format::Github,
                     _ => Format::Text,
-                },
+                }),
                 require_filter: self.has("--require-filter"),
             },
             "install" => Command::Install(InstallOptions {
@@ -264,10 +252,8 @@ impl Parsed {
                 portable: self.has("--portable"),
                 command: self.value("--command"),
                 if_repo: self.has("--if-repo"),
-                dry_run: self.has("--dry-run"),
             }),
             "uninstall" => Command::Uninstall(self.scope()),
-            "status" => Command::Status { global: self.has("--global") },
             other => unreachable!("{other}"),
         };
         Action::Run(command)
@@ -306,8 +292,17 @@ pub fn parse(args: &[OsString]) -> Result<Action, Usage> {
         return Ok(Action::Overview);
     };
     let name = command.to_string_lossy();
+    if name == "status" {
+        return Err(Usage::top(
+            "status was removed in 0.12: run `dotenv-stripout install` to check and repair the setup",
+        ));
+    }
     let Some(sub) = COMMANDS.iter().find(|c| c.name == name) else {
-        let choices: Vec<String> = COMMANDS.iter().map(|c| format!("'{}'", c.name)).collect();
+        let choices: Vec<String> = COMMANDS
+            .iter()
+            .filter(|c| !PLUMBING.contains(&c.name))
+            .map(|c| format!("'{}'", c.name))
+            .collect();
         return Err(Usage::top(format!(
             "argument COMMAND: invalid choice: '{name}' (choose from {})",
             choices.join(", ")
@@ -416,12 +411,12 @@ mod tests {
         assert!(matches!(parse_args(&["-V"]), Ok(Action::Print(v)) if v.ends_with(VERSION)));
         assert!(matches!(
             parse_args(&["check", "--rev", "HEAD"]),
-            Ok(Action::Run(Command::Check { target: Target::Rev(rev), format: Format::Text, require_filter: false }))
+            Ok(Action::Run(Command::Check { target: Target::Rev(rev), format: None, require_filter: false }))
                 if rev == "HEAD"
         ));
         assert!(matches!(
             parse_args(&["check", "--range=main..HEAD", "--format", "github"]),
-            Ok(Action::Run(Command::Check { target: Target::Range(range), format: Format::Github, .. }))
+            Ok(Action::Run(Command::Check { target: Target::Range(range), format: Some(Format::Github), .. }))
                 if range == "main..HEAD"
         ));
         assert!(matches!(
@@ -458,8 +453,7 @@ mod tests {
 
     #[test]
     fn usage_errors() {
-        assert!(matches!(parse_args(&["status", "--"]), Ok(Action::Run(Command::Status { .. }))));
-        assert_eq!(usage_message(&["status", "x"]), "unrecognized arguments: x");
+        assert!(usage_message(&["status"]).starts_with("status was removed in 0.12"));
         assert_eq!(
             usage_message(&["install", "--local", "--global"]),
             "argument --global: not allowed with argument --local"
